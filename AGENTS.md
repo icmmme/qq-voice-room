@@ -11,11 +11,11 @@ Use PowerShell with `npm.cmd` (if `npm.ps1` is blocked):
 ```powershell
 npm.cmd ci --ignore-scripts --no-audit --no-fund
 npm.cmd run build
-node --test dist/tests/voice-room-request-lifecycle.test.js
+node --test dist/tests/voice-room-memory.test.js dist/tests/voice-room-image-context.test.js dist/tests/voice-room-tuning.test.js dist/tests/voice-room-qr-portal.test.js dist/tests/voice-room-request-lifecycle.test.js
 node dist/scripts/demo.js
 ```
 
-GitHub Actions (`Product CI`, `.github/workflows/product-ci.yml`) runs the same install, build, and full lifecycle test suite on PRs targeting `main`.
+GitHub Actions (`Product CI`, `.github/workflows/product-ci.yml`) runs the same install, build, and `dist/tests/voice-room-request-lifecycle.test.js` suite on PRs targeting `main`.
 
 ## Safety Boundaries
 
