@@ -1067,7 +1067,7 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
         : hasSearchTools ? `1 to ${maxSegments} segments` : "one or two character lines";
       payload.outputProtocol = `Return ONLY one JSON object matching {"kind":"skip"} or `
         + `{"kind":"reply","segments":[${maxSegments === 1 ? '"one short segment"' : '"one or two character lines"'}]}. `
-        + `Use ${segmentRule}. Each segment must be non-empty and at most ${maxChars} Unicode characters. ${hasSearchTools ? "" : "No tools, "}URLs, markdown, `
+        + `Use ${segmentRule}. Each segment must be non-empty and at most ${maxChars} Unicode characters. ${hasSearchTools ? "No " : "No tools, "}URLs, markdown, `
         + `role prefixes, or extra fields. ` + (ambient ? "Choose skip if there is no appropriate reply."
           : "A real explicit @ must not be skipped.");
     }
@@ -1307,6 +1307,7 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
             ...(deep ? { deep: true, maxSegments } : canAutoSearch ? { maxSegments } : {}),
             ...(request.source === "direct" && this.lifecycleWorker?.web && (deep || canAutoSearch)
               ? { web: this.lifecycleWorker.web } : {}),
+            ...(deep || canAutoSearch ? { deadlineMs: remaining } : {}),
             ...(fetchedImages.length ? { images: fetchedImages } : {}),
           };
           return Object.keys(generateOptions).length > 0

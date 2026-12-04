@@ -6001,7 +6001,7 @@ test("roomLifecycleGenerator runs multi-round web_search + web_fetch, handles se
   assert.equal(sse.requests.length, 2);
   assert.ok((sse.requests[0]!.tools?.length ?? 0) > 0);
   assert.equal(sse.requests[1]!.tools?.length ?? 0, 0);
-  assert.deepEqual(sse.requests[1]!.response_format, { type: "json_object" });
+  assert.equal(sse.requests[1]!.response_format, undefined);
 });
 
 test("room skills provide idiomatic Chinese QQ group-chat guidance with Analytical Lens and grounding", async () => {
@@ -6429,8 +6429,12 @@ test("roomLifecycleGenerator sends image_url to dedicated vision model and falls
     assert.equal(capturedRequests[1]!.model, "deepseek-flash");
     const fallbackUser = capturedRequests[1]!.messages.find(m => m.role === "user");
     assert.equal(typeof fallbackUser?.content, "string", "fallback request must strip ImageContent");
-    const fallbackSystem = capturedRequests[1]!.messages.find(m => m.role === "system");
-    assert.ok(typeof fallbackSystem?.content === "string" && fallbackSystem.content.includes("viewing the image failed"));
+    assert.ok(
+      typeof fallbackUser?.content === "string"
+        && fallbackUser.content.includes("【图片输入状态】")
+        && fallbackUser.content.includes("图片加载失败"),
+      "fallback user message must retain image failure notice",
+    );
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

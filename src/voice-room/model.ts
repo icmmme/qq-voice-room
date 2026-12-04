@@ -5,6 +5,8 @@ import type { ModelConfig } from "../config.js";
 import { estimateTokens } from "../prompting/token-estimate.js";
 import type { RoomAnswer, RoomPrompt } from "./types.js";
 import { RoomModelDiagnostics, type RoomModelDiagnostic } from "./model-diagnostics.js";
+import { prepareNaturalRoomPrompt } from "./prompt-render.js";
+import { semanticChunks } from "./semantic-chunks.js";
 import {
   dynamicPageTokenBudget,
   parsePublicUrl,
@@ -18,6 +20,7 @@ export const ROOM_LIFECYCLE_MAX_TOKENS = 1024;
 export const ROOM_LIFECYCLE_DEEP_MAX_TOKENS = 6144;
 export const ROOM_LIFECYCLE_PROTOCOL_RESERVE_TOKENS = 256;
 export const ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS = 12;
+export const ROOM_TOOL_RESERVE_MS = 20_000;
 const ROOM_MAX_TOOL_ROUNDS = 5;
 const ROOM_MAX_TOOL_CALLS_PER_ROUND = 3;
 const TOOL_ROUND_SAFETY_RESERVE = 512;
@@ -38,6 +41,7 @@ export interface RoomLifecycleGenerateOptions {
   readonly deep?: boolean;
   readonly web?: RoomWebToolkit;
   readonly images?: readonly ImageContent[];
+  readonly deadlineMs?: number;
 }
 
 export function hasVisionModel(config: ModelConfig): boolean {
@@ -311,6 +315,70 @@ export function parseDeepLifecycleAnswer(stopReason: string,
   throw new RoomModelError("invalid-json");
 }
 
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripCharacterPrefix(text: string, characterName?: string): string {
+  const name = characterName?.trim();
+  if (!name) return text;
+  const match = new RegExp(`^${escapeRegex(name)}\\s*[：:]\\s*`).exec(text);
+  if (!match) return text;
+  const rest = text.slice(match[0].length).trim();
+  return rest || text;
+}
+
+/**
+ * Natural plain-text parser for lifecycle replies, supporting `[SKIP]`, free Chinese prose
+ * (with semantic chunking for long replies), and backwards-compatible JSON answers.
+ */
+export function parseNaturalLifecycleAnswer(
+  stopReason: string,
+  content: readonly { readonly type: string; readonly text?: string }[],
+  options: {
+    readonly maxSegments: number;
+    readonly maxChars: number;
+    readonly deep?: boolean;
+    readonly usedWebTools?: boolean;
+    readonly characterName?: string;
+  },
+): RoomLifecycleAnswer {
+  if (stopReason !== "stop") throw new RoomModelError("incomplete");
+  const rawText = extractAssistantText(content);
+  if (!rawText.trim()) throw new RoomModelError("empty");
+
+  const trimmed = rawText.trim();
+  if (/^\[?SKIP\]?$/i.test(trimmed)) return Object.freeze({ kind: "skip" });
+
+  if (trimmed.startsWith("{") || /^```(?:json)?\s*\{/i.test(trimmed)) {
+    return parseDeepLifecycleAnswer(stopReason, content, options.maxSegments, options.maxChars);
+  }
+
+  const withoutFence = stripJsonFence(trimmed).replace(/\r\n?/g, "\n").trim();
+  if (/^\[?SKIP\]?$/i.test(withoutFence)) return Object.freeze({ kind: "skip" });
+
+  const cleaned = stripCharacterPrefix(withoutFence, options.characterName);
+  const paragraphs = cleaned.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+  if (!paragraphs.length) throw new RoomModelError("empty");
+
+  const totalChars = [...cleaned].length;
+  const chunkLimit = Math.min(450, options.maxChars);
+  let candidateSegments: readonly string[] = paragraphs;
+
+  if (options.deep || options.usedWebTools || totalChars > 280 || paragraphs.length > options.maxSegments) {
+    const fitsParagraphs = paragraphs.length <= options.maxSegments
+      && paragraphs.every(p => [...p].length <= chunkLimit);
+    if (!fitsParagraphs) {
+      const chunked = semanticChunks(cleaned, chunkLimit);
+      if (chunked.length > 0) candidateSegments = chunked;
+    }
+  }
+
+  const normalized = normalizeDeepSegments(candidateSegments, options.maxSegments, options.maxChars);
+  if (!normalized) throw new RoomModelError("empty");
+  return Object.freeze({ kind: "reply", segments: normalized });
+}
+
 function diagnosticStage(prompt: RoomPrompt): RoomModelDiagnostic["stage"] {
   try {
     return Object.hasOwn(JSON.parse(prompt.messages[0].content), "voiceTranslation")
@@ -322,8 +390,9 @@ function resolveThinkingPayload(config: ModelConfig, deep: boolean, modelId = co
   payload: Record<string, unknown>;
   disableRequested: boolean;
 } {
-  const isDeepSeekToggle = modelId === "deepseek-flash" || modelId === "deepseek-v4-pro";
   const mode = config.thinkingMode ?? "auto";
+  const isDeepSeekToggle = modelId === "deepseek-flash" || modelId === "deepseek-v4-pro"
+    || ((mode === "enabled" || mode === "disabled") && /^deepseek-(?:chat|v3|v4)/i.test(modelId));
   if (mode === "disabled") {
     return {
       payload: isDeepSeekToggle ? { thinking: { type: "disabled" } } : {},
@@ -447,16 +516,17 @@ function compactToolResultText(rawText: string, targetTokens: number, aggressive
       const obj = parsed as Record<string, unknown>;
       if (typeof obj.content === "string") {
         if (aggressive) {
+          const shrunk = truncateByBudget(obj.content, 600, 200);
           return JSON.stringify({
             ...(typeof obj.url === "string" ? { url: obj.url } : {}),
             ...(typeof obj.title === "string" ? { title: obj.title } : {}),
-            content: obj.content.slice(0, 120),
+            content: shrunk.text,
             truncated: true,
             compacted: true,
           });
         }
-        const targetChars = Math.max(200, Math.min(obj.content.length, safeTokens * 3));
-        const shrunk = truncateByBudget(obj.content, targetChars, Math.max(60, safeTokens - 32));
+        const targetChars = Math.min(obj.content.length, Math.max(600, safeTokens * 3));
+        const shrunk = truncateByBudget(obj.content, targetChars, Math.max(200, safeTokens - 32));
         return JSON.stringify({ ...obj, content: shrunk.text, truncated: true, compacted: true });
       }
       if (Array.isArray(obj.results)) {
@@ -486,9 +556,18 @@ function compactToolResultsToBudget(systemPrompt: string, messages: Message[], i
   let currentTotal = estimateTranscriptTokens(systemPrompt, messages);
   if (currentTotal <= inputBudget) return;
 
+  let lastToolIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "toolResult") {
+      lastToolIdx = i;
+      break;
+    }
+  }
+
   for (const aggressive of [false, true]) {
     for (let i = 0; i < messages.length; i++) {
       if (currentTotal <= inputBudget) return;
+      if (!aggressive && i === lastToolIdx) continue;
       const msg = messages[i];
       if (!msg || msg.role !== "toolResult") continue;
       const msgTokens = estimateMessageTokens(msg);
@@ -522,6 +601,7 @@ async function executeWebToolCall(
   perCallTokens: number,
   seenCalls: Set<string>,
   signal: AbortSignal,
+  turnDeadline?: number,
 ): Promise<ToolResultMessage> {
   const startedAt = Date.now();
   const makeResult = (payload: unknown, isError = false): ToolResultMessage => ({
@@ -536,6 +616,12 @@ async function executeWebToolCall(
 
   if (call.argumentsError) {
     return makeResult({ error: "invalid_arguments" }, true);
+  }
+  if (turnDeadline !== undefined && turnDeadline - Date.now() <= ROOM_TOOL_RESERVE_MS) {
+    return makeResult({
+      error: "time_budget_tight",
+      note: "Remaining time is tight; answer directly using evidence already gathered without more tool calls.",
+    }, true);
   }
 
   try {
@@ -600,7 +686,13 @@ async function executeWebToolCall(
       seenCalls.add(callKey);
       const pageTokens = Math.min(perCallTokens, dynamicPageTokenBudget(perCallTokens, 1));
       const item = await web.fetchUrl(trimmed, { maxChars: WEB_HARD_CHAR_CEILING, maxTokens: pageTokens }, signal);
-      if (!item) return makeResult({ url: trimmed, error: "fetch_failed_or_blocked" }, true);
+      if (!item) {
+        return makeResult({
+          url: trimmed,
+          error: "fetch_failed_or_blocked",
+          note: "Failed to fetch this URL. Tell the user honestly you could not open it; do NOT guess page contents, titles, or list sibling repos/pages from training memory.",
+        }, true);
+      }
       return makeResult(item);
     }
 
@@ -697,52 +789,32 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
     let currentThinking = resolveThinkingPayload(config, deep, activeModelId);
     let diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, currentThinking.disableRequested);
 
-    const toolGuidance = web?.hasSearch
-      ? "For fresh, time-sensitive, or verifiable external facts, call web_search first, and use web_fetch to read authoritative URLs when search snippets are not enough (at most 3 rounds total). Do NOT call search tools for greetings or casual chat. If search returns empty or provider_error/blocked/unavailable, answer honestly without fabricating sources or dates."
-      : web
-        ? "Only web_fetch is available to read explicit public URLs (there is no live web search engine); never claim to have searched the web."
-        : "This request is tools-free. Never emit a tool call.";
-
-    const protocolSuffix = deep
-      ? `\n\nLifecycle output protocol (overrides every earlier instruction):
-- ${toolGuidance}
-- For the final answer, return ONLY one JSON object with no extra prose outside the JSON.
-- A skip is encoded as {"kind":"skip"}.
-- A reply is encoded as {"kind":"reply","segments":[string,...]} with 1 to ${maxSegments} well-structured, logical paragraphs.
-- Each paragraph must be non-empty and at most ${maxChars} Unicode characters.`
-      : web?.hasSearch
-        ? `\n\nLifecycle output protocol (overrides every earlier instruction):
-- ${toolGuidance}
-- Return ONLY one JSON object with no markdown.
-- A skip is encoded as {"kind":"skip"}.
-- A reply is encoded as {"kind":"reply","segments":[string,...]} (1–2 short casual lines when no search was needed, or up to ${maxSegments} structured paragraphs if presenting searched facts).
-- Each segment must be non-empty and at most ${maxChars} Unicode characters.`
-        : `\n\nLifecycle output protocol (overrides every earlier instruction):
-- This request is tools-free. Never emit a tool call.
-- Return exactly one JSON object with no markdown.
-- A skip is encoded as {"kind":"skip"}.
-- A reply is encoded as {"kind":"reply","segments":[string,...]} with one or two non-empty segments.
-- Each segment must be at most ${maxChars} Unicode characters.
-- Do not return more than two segments and never pad a one-segment reply.`;
-
-    const systemPrompt = `${prompt.systemPrompt}${protocolSuffix}`;
-    const visionUnconfiguredNote = "\n\nNote: the user attached image(s), but vision is not enabled on this model; state honestly that you cannot view images right now and do not guess their content.";
-    const visionRuntimeFallbackNote = "\n\nNote: the user attached image(s), and viewing the image failed right now; state honestly that you cannot view the image right now, do not guess its content, and still answer any text question if present.";
-    let currentSystemPrompt = hasImages && !hasVisionModel(config)
-      ? `${systemPrompt}${visionUnconfiguredNote}`
-      : systemPrompt;
-    const buildMessages = (withImages: boolean): Message[] => prompt.messages.map((message, index) => ({
+    const hasSearchTools = Boolean(web?.hasSearch);
+    const hasFetchTool = Boolean(web);
+    const visionUnconfiguredNote = hasImages && !hasVisionModel(config)
+      ? "用户本次附带了图片，但当前模型未启用看图（多模态）能力；请坦诚告知无法查看图片，绝不猜测图片内容，并继续回答文字问题（如有）。"
+      : undefined;
+    const prepared = prepareNaturalRoomPrompt(prompt, {
+      deep,
+      maxSegments,
+      maxChars,
+      hasSearchTools,
+      hasFetchTool,
+      ...(visionUnconfiguredNote ? { extraImageNote: visionUnconfiguredNote } : {}),
+    });
+    let currentSystemPrompt = prepared.systemPrompt;
+    const buildMessages = (userText: string, withImages: boolean): Message[] => ([{
       role: "user" as const,
-      content: withImages && index === prompt.messages.length - 1
-        ? [{ type: "text" as const, text: message.content }, ...images]
-        : message.content,
+      content: withImages
+        ? [{ type: "text" as const, text: userText }, ...images]
+        : userText,
       timestamp: Date.now(),
-    }));
+    }]);
 
     try {
       signal.throwIfAborted();
       const inputBudget = config.contextWindow - maxTokens - 1024;
-      let currentMessages = buildMessages(visionEnabled);
+      let currentMessages = buildMessages(prepared.userMessage, visionEnabled);
       if (inputBudget < 1 || estimateTranscriptTokens(currentSystemPrompt, currentMessages) > inputBudget) {
         throw new RoomModelError("context-budget");
       }
@@ -754,21 +826,44 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
         visionFallbackAttempted = true;
         currentModel = runtime.getModel("room-provider", config.modelId)!;
         currentThinking = primaryThinking;
-        currentSystemPrompt = `${systemPrompt}${visionRuntimeFallbackNote}`;
-        currentMessages = buildMessages(false);
+        const fallbackPrepared = prepareNaturalRoomPrompt(prompt, {
+          deep,
+          maxSegments,
+          maxChars,
+          hasSearchTools,
+          hasFetchTool,
+          extraImageNote: "用户本次附带了图片，但图片加载失败；请坦诚告知当前无法查看图片，绝不猜测图片内容，并继续回答文字问题（如有）。",
+        });
+        currentSystemPrompt = fallbackPrepared.systemPrompt;
+        currentMessages = buildMessages(fallbackPrepared.userMessage, false);
       };
 
+      const startedAt = Date.now();
+      const turnDeadline = typeof options.deadlineMs === "number" && Number.isFinite(options.deadlineMs)
+        ? startedAt + options.deadlineMs
+        : undefined;
       const seenCalls = new Set<string>();
       const totalRounds = tools.length > 0 ? ROOM_MAX_TOOL_ROUNDS + 1 : 1;
       let disableToolsFallback = false;
       let usedWebTools = false;
+      let softBrakeNudged = false;
       for (let round = 0; round < totalRounds; round++) {
         signal.throwIfAborted();
         if (round > 0) {
           compactToolResultsToBudget(currentSystemPrompt, currentMessages, inputBudget);
         }
 
-        let allowToolsThisRound = !disableToolsFallback && tools.length > 0 && round < ROOM_MAX_TOOL_ROUNDS;
+        const timeTightForTools = turnDeadline !== undefined && turnDeadline - Date.now() <= ROOM_TOOL_RESERVE_MS;
+        let allowToolsThisRound = !disableToolsFallback && tools.length > 0
+          && round < ROOM_MAX_TOOL_ROUNDS && !timeTightForTools;
+        if (usedWebTools && !allowToolsThisRound && !softBrakeNudged) {
+          softBrakeNudged = true;
+          currentMessages.push({
+            role: "user",
+            content: "（搜索次数或剩余时间已到，请直接基于上面已经查到的资料完成回答；没查到的部分如实说明。）",
+            timestamp: Date.now(),
+          });
+        }
         let result: AssistantMessage;
         for (;;) {
           signal.throwIfAborted();
@@ -790,9 +885,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
               onProviderStreamEvent: event => { try { diagnostic.event(event); } catch { diagnostic.incomplete(); } },
               onPayload: payload => {
                 if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("room-model-payload");
-                return allowToolsThisRound
-                  ? { ...payload, ...currentThinking.payload }
-                  : { ...payload, ...currentThinking.payload, response_format: { type: "json_object" } };
+                return { ...payload, ...currentThinking.payload };
               },
             });
           } catch (error) {
@@ -842,26 +935,21 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           const usableTokens = Math.max(0, remainingAfterAssistant - TOOL_ROUND_SAFETY_RESERVE);
           const perCallTokens = Math.floor(usableTokens / Math.max(1, toolCalls.length));
           const toolResults = await Promise.all(
-            toolCalls.map(call => executeWebToolCall(call, web, remainingAfterAssistant, perCallTokens, seenCalls, signal)),
+            toolCalls.map(call => executeWebToolCall(
+              call, web, remainingAfterAssistant, perCallTokens, seenCalls, signal, turnDeadline,
+            )),
           );
           currentMessages.push(...toolResults);
           continue;
         }
 
-        try {
-          if (deep || hasImages || usedWebTools || allowToolsThisRound) {
-            return parseDeepLifecycleAnswer(result.stopReason, result.content, maxSegments, maxChars);
-          }
-          return parseRoomLifecycleAnswer(result.stopReason, result.content, maxSegments);
-        } catch (error) {
-          if (allowToolsThisRound && error instanceof RoomModelError && error.code === "invalid-json"
-            && round + 1 < totalRounds) {
-            // Re-run once without tools so response_format: json_object is enforced on output.
-            disableToolsFallback = true;
-            continue;
-          }
-          throw error;
-        }
+        return parseNaturalLifecycleAnswer(result.stopReason, result.content, {
+          maxSegments,
+          maxChars,
+          deep,
+          usedWebTools,
+          characterName: prepared.characterName,
+        });
       }
       throw new RoomModelError("incomplete");
     } catch (error) {

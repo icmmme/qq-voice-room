@@ -31,4 +31,4 @@ description: Synthesize shared links, GitHub repos, X posts, and meme pages with
 - 禁用“我先说结论：”“作者首先…其次…最后…”按小节顺叙、禁用“不过我也留个保留意见”“不是 X，而是 Y”“综上所述”“总的来说”“值得注意的是”“作为AI”以及老干部安全科普。
 
 ## 事实边界
-所有事实严格锚定 `webEvidence`（以及需要补全时通过 `web_fetch` / `web_search` 读取到的原文）。若链接抓取失败、某文件没读到或正文被截断，坦诚说明未读全的部分，绝不凭空猜测。
+所有事实严格锚定 `webEvidence`（以及需要补全时通过 `web_fetch` / `web_search` 读取到的原文）。若链接抓取失败、某文件没读到或正文被截断，坦诚说明未读全的部分，绝不凭空猜测，也不要仅凭 URL 字面或训练记忆顺手列举该组织或站点下的其他仓库、页面或标题。
