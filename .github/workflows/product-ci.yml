@@ -4,12 +4,15 @@ on:
   pull_request:
     branches:
       - main
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -52,6 +55,14 @@ jobs:
             Write-Host 'npm cache: miss'
           }
 
+      - name: Run repository hygiene & CI script tests
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          node scripts/ci/check-hygiene.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test scripts/ci/*.test.mjs
+          exit $LASTEXITCODE
+
       - name: Install locked dependencies
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
@@ -72,12 +83,18 @@ jobs:
           Write-Host ('Compile elapsed: {0:F3} seconds' -f $timer.Elapsed.TotalSeconds)
           exit $exitCode
 
-      - name: Run the complete compiled lifecycle suite
+      - name: Run all compiled test suites
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $timer = [System.Diagnostics.Stopwatch]::StartNew()
-          node --test --test-reporter=tap dist/tests/voice-room-request-lifecycle.test.js
+          node scripts/ci/run-tests.mjs --reporter=tap
           $exitCode = $LASTEXITCODE
           $timer.Stop()
-          Write-Host ('Lifecycle suite elapsed: {0:F3} seconds' -f $timer.Elapsed.TotalSeconds)
+          Write-Host ('Test suites elapsed: {0:F3} seconds' -f $timer.Elapsed.TotalSeconds)
           exit $exitCode
+
+      - name: Run demo smoke check
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          node dist/scripts/demo.js
+          exit $LASTEXITCODE

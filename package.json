@@ -9,8 +9,10 @@
   "scripts": {
     "build": "tsc --noEmit false --outDir dist --rootDir .",
     "typecheck": "tsc --noEmit",
+    "ci:hygiene": "node scripts/ci/check-hygiene.mjs",
+    "test:ci-scripts": "node --test scripts/ci/*.test.mjs",
     "pretest": "npm run build",
-    "test": "node --test dist/tests/voice-room-request-lifecycle.test.js",
+    "test": "node scripts/ci/run-tests.mjs",
     "predemo": "npm run build",
     "demo": "node dist/scripts/demo.js",
     "preroom:doctor": "npm run build",

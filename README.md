@@ -16,9 +16,9 @@
 
 ```powershell
 npm.cmd ci --ignore-scripts --no-audit --no-fund
-npm.cmd run build
-node dist/scripts/demo.js
-node --test dist/tests/voice-room-memory.test.js dist/tests/voice-room-image-context.test.js dist/tests/voice-room-tuning.test.js dist/tests/voice-room-qr-portal.test.js dist/tests/voice-room-request-lifecycle.test.js
+npm.cmd run ci:hygiene
+npm.cmd test
+npm.cmd run demo
 ```
 
 离线演示会向两个虚构角色发出双 `@` 请求并走完 V2 生命周期队列；模型与消息回执均为本地模拟，无需 API Key、QQ 账号或 TTS。
