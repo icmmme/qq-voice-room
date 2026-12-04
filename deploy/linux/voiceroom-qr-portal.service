@@ -1,0 +1,20 @@
+[Unit]
+Description=QQ VoiceRoom QR Portal and WeChat Push
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/voiceroom/app
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Shanghai
+EnvironmentFile=/etc/voiceroom/qr-portal.env
+ExecStart=/usr/bin/node /opt/voiceroom/app/dist/scripts/qr-portal.js
+Restart=on-failure
+RestartSec=3
+MemoryHigh=96M
+MemoryMax=128M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

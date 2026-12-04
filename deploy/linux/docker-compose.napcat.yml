@@ -1,0 +1,50 @@
+services:
+  napcat-bot-a:
+    image: mlikiowa/napcat-docker:latest
+    container_name: napcat-bot-a
+    hostname: napcat-bot-a
+    restart: unless-stopped
+    networks:
+      - voiceroom-net
+    mac_address: "02:42:ac:1c:00:a1"
+    ports:
+      - "127.0.0.1:6099:6099"
+    mem_limit: 420m
+    memswap_limit: 900m
+    environment:
+      - TZ=Asia/Shanghai
+      - NAPCAT_UID=0
+      - NAPCAT_GID=0
+      - ACCOUNT=<BOT_A_QQ>
+      - WEBUI_PORT=6099
+      - WEBUI_TOKEN=<CHANGE_ME_TOKEN_A>
+    volumes:
+      - ./bot-a/qq:/app/.config/QQ
+      - ./bot-a/config:/app/napcat/config
+
+  napcat-bot-b:
+    image: mlikiowa/napcat-docker:latest
+    container_name: napcat-bot-b
+    hostname: napcat-bot-b
+    restart: unless-stopped
+    networks:
+      - voiceroom-net
+    mac_address: "02:42:ac:1c:00:b2"
+    ports:
+      - "127.0.0.1:6100:6100"
+    mem_limit: 420m
+    memswap_limit: 900m
+    environment:
+      - TZ=Asia/Shanghai
+      - NAPCAT_UID=0
+      - NAPCAT_GID=0
+      - ACCOUNT=<BOT_B_QQ>
+      - WEBUI_PORT=6100
+      - WEBUI_TOKEN=<CHANGE_ME_TOKEN_B>
+    volumes:
+      - ./bot-b/qq:/app/.config/QQ
+      - ./bot-b/config:/app/napcat/config
+
+networks:
+  voiceroom-net:
+    driver: bridge

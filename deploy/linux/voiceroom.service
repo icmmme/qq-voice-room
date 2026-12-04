@@ -1,0 +1,22 @@
+[Unit]
+Description=QQ VoiceRoom runtime
+After=network-online.target sing-box-voiceroom.service docker.service
+Wants=network-online.target sing-box-voiceroom.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/voiceroom/app
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Shanghai
+Environment=HTTP_PROXY=http://127.0.0.1:7890
+Environment=HTTPS_PROXY=http://127.0.0.1:7890
+Environment=NO_PROXY=127.0.0.1,localhost,::1,api.deepseek.com,api.bochaai.com
+ExecStart=/usr/bin/node --env-file=/etc/voiceroom/room.env --env-file=/etc/voiceroom/fish.env /opt/voiceroom/app/dist/scripts/room-qq.js run --config /etc/voiceroom/room.lifecycle.json
+Restart=on-failure
+RestartSec=3
+MemoryHigh=256M
+MemoryMax=384M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

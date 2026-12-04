@@ -1,0 +1,16 @@
+[Unit]
+Description=sing-box client for VoiceRoom outbound APIs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/sing-box run -c /etc/sing-box/voiceroom.json
+Restart=on-failure
+RestartSec=3
+MemoryHigh=96M
+MemoryMax=128M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
