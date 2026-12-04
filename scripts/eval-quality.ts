@@ -250,6 +250,72 @@ const SCENARIOS: readonly EvalScenario[] = [
     ],
   },
   {
+    id: "jiajia-arbrix-vs-aibrix",
+    title: "盲测1 · 易混概念纠偏（Arbrix vs AIBrix）",
+    deep: true,
+    hasSearchTools: true,
+    hasFetchTool: true,
+    maxSegments: 6,
+    history: [
+      msg(190, "user", "20001", "@小露 Arbrix是什么？AIBrix又是什么", 0),
+    ],
+  },
+  {
+    id: "jiajia-airi-devlog",
+    title: "盲测2 · 冷门近况查证（Project AIRI DevLog）",
+    deep: true,
+    hasSearchTools: true,
+    hasFetchTool: true,
+    maxSegments: 6,
+    history: [
+      msg(200, "user", "20002", "@小露 Project AIRI的DevLog为什么不更新了", 0),
+    ],
+  },
+  {
+    id: "jiajia-wam-vla-llm",
+    title: "盲测3 · 前沿架构对比（WAM vs VLA vs LLM）",
+    deep: true,
+    hasSearchTools: true,
+    hasFetchTool: true,
+    maxSegments: 6,
+    history: [
+      msg(210, "user", "20001", "@小露 WAM是什么模型，与VLA及LLM架构如何对比", 0),
+    ],
+  },
+  {
+    id: "jiajia-aibrix-vs-llmd",
+    title: "盲测4 · 基础设施选型（AIBrix vs llm-d）",
+    deep: true,
+    hasSearchTools: true,
+    hasFetchTool: true,
+    maxSegments: 6,
+    history: [
+      msg(220, "user", "20002", "@小露 AIBrix与llm-d等推理控制面怎么选", 0),
+    ],
+  },
+  {
+    id: "jiajia-local-vs-web-file",
+    title: "盲测5 · 底层机制（本地 Coding Agent vs 网页端文件处理）",
+    deep: true,
+    hasSearchTools: true,
+    hasFetchTool: true,
+    maxSegments: 6,
+    history: [
+      msg(230, "user", "20001", "@小露 本地Coding Agent与网页端处理文件有何不同", 0),
+    ],
+  },
+  {
+    id: "jiajia-agy-working-stuck",
+    title: "盲测6 · 产品排障（Antigravity 卡在 working 状态）",
+    deep: true,
+    hasSearchTools: true,
+    hasFetchTool: true,
+    maxSegments: 6,
+    history: [
+      msg(240, "user", "20002", "@小露 Antigravity长任务卡在working状态怎么办", 0),
+    ],
+  },
+  {
     id: "image-missing",
     title: "图片拉取失败防幻觉",
     deep: false,
@@ -395,10 +461,10 @@ async function main() {
       } else {
         const started = Date.now();
         const useWeb = web && (s.hasSearchTools || s.hasFetchTool) ? web : undefined;
-        const ans = await generator!(internalPrompt, AbortSignal.timeout(45_000), LIMITS.maxTextChars, {
+        const ans = await generator!(internalPrompt, AbortSignal.timeout(LIMITS.replyDeadlineMs), LIMITS.maxTextChars, {
           deep: s.deep,
           maxSegments: s.maxSegments,
-          deadlineMs: 45_000,
+          deadlineMs: LIMITS.replyDeadlineMs,
           ...(useWeb ? { web: useWeb } : {}),
         });
         const ms = Date.now() - started;
