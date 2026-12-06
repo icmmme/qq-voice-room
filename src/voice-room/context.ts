@@ -8,6 +8,7 @@ export type WorkerPromptBudgetComponent = WorkerContextBudgetComponent;
 export type WorkerPromptBudgetDiagnostic = WorkerContextBudgetDiagnostic;
 
 export const ROOM_HISTORY_GAP_MS = 45 * 60 * 1000;
+export const ROOM_HISTORY_ZOMBIE_GAP_MS = 7 * 24 * 60 * 60 * 1000;
 export const ROOM_HISTORY_MAX_ROWS = 25;
 
 export interface WebEvidenceItem {
@@ -334,7 +335,7 @@ export function buildRoomPromptFromPages(character: RoomCharacter, persona: stri
     || Buffer.byteLength(persona, "utf8") > 64 * 1024) throw new Error("room-persona-invalid");
   const systemPrompt = roomSystemPrompt(character, persona);
   const maxHistoryRows = Math.max(1, Math.min(limits.maxHistory, options.maxHistoryRows ?? ROOM_HISTORY_MAX_ROWS));
-  const historyGapMs = options.historyGapMs ?? ROOM_HISTORY_GAP_MS;
+  const historyGapMs = options.historyGapMs ?? ROOM_HISTORY_ZOMBIE_GAP_MS;
   const selection = selectHistoryForPrompt({
     requiredHistory: target,
     loadPage,

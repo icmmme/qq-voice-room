@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readModelConfig } from "../src/config.js";
 import { estimateTokens } from "../src/prompting/token-estimate.js";
-import { buildRoomPromptFromPages, ROOM_HISTORY_GAP_MS } from "../src/voice-room/context.js";
+import { buildRoomPromptFromPages } from "../src/voice-room/context.js";
 import { roomLifecycleGenerator } from "../src/voice-room/model.js";
 import { prepareNaturalRoomPrompt } from "../src/voice-room/prompt-render.js";
 import { loadRoomSkill, selectRoomSkill } from "../src/voice-room/skills.js";
@@ -378,7 +378,6 @@ function buildScenarioPrompt(s: EvalScenario) {
     LIMITS,
     {
       now: NOW,
-      historyGapMs: ROOM_HISTORY_GAP_MS,
       ...(s.quotedMessage ? { quotedMessage: s.quotedMessage } : {}),
       ...(s.webEvidence ? { webEvidence: s.webEvidence } : {}),
     },

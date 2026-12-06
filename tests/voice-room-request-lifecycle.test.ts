@@ -5125,7 +5125,8 @@ test("lifecyclePrompt leaves room for 1024-token output and generator protocol s
   assert.deepEqual(h.dispatches.map(d => d.text), ["满历史也能正常生成"]);
 });
 
-test("overnight 45-min context gap cutoff drops stale history while keeping explicitly quoted message", async t => {
+test("L1 context retains 10-hour overnight history with gap marker while 7-day zombie cutoff drops stale rows and keeps explicit quote", async t => {
+  const { prepareNaturalRoomPrompt } = await import("../src/voice-room/prompt-render.js");
   let now = Date.parse("2026-11-24T22:00:00Z");
   const dir = mkdtempSync(join(tmpdir(), "qq-room-overnight-"));
 
@@ -5135,13 +5136,14 @@ test("overnight 45-min context gap cutoff drops stale history while keeping expl
     model: { generate: async () => ({ kind: "reply", segments: ["ok"] }) },
   });
   let h: LifecycleHarness | undefined;
+  let h2: LifecycleHarness | undefined;
   try {
     assert.equal(h1.receive("8101", "昨晚聊到一半的旧话题一"), "observed");
     now += 60_000;
     assert.equal(h1.receive("8102", "昨晚聊到一半的旧话题二"), "observed");
     await h1.close();
 
-    // Advance 10 hours (next morning) and reopen the room store
+    // Advance 10 hours (next morning) and reopen the room store: L1 keeps recent messages and marks the 10-hour pause
     now += 10 * 60 * 60 * 1000;
     h = await lifecycleHarness(t, {
       root: dir,
@@ -5156,25 +5158,49 @@ test("overnight 45-min context gap cutoff drops stale history while keeping expl
       quotedMessage?: { text: string };
     };
     assert.ok(typeof morningPayload.currentTime === "string" && morningPayload.currentTime.length >= 10);
-    assert.equal(morningPayload.visibleHistory.length, 1);
-    assert.equal(morningPayload.visibleHistory[0]!.text, "早安呀");
-    assert.equal(morningPayload.visibleHistory[0]!.ago, "刚刚");
+    assert.equal(morningPayload.visibleHistory.length, 3);
+    assert.deepEqual(morningPayload.visibleHistory.map(row => row.text), ["昨晚聊到一半的旧话题一", "昨晚聊到一半的旧话题二", "早安呀"]);
+    assert.equal(morningPayload.visibleHistory[2]!.ago, "刚刚");
     assert.equal(morningPayload.quotedMessage, undefined);
+    const renderedMorning = prepareNaturalRoomPrompt(h.prompts[0]!, {
+      deep: false,
+      maxSegments: 2,
+      maxChars: 200,
+      hasSearchTools: false,
+      hasFetchTool: false,
+    });
+    assert.ok(renderedMorning.userMessage.includes("【以下是 10 小时前的聊天】"));
+    assert.ok(renderedMorning.userMessage.includes("昨晚聊到一半的旧话题二"));
 
-    // Now explicitly quote last night's message 8101 without pulling in 8102
+    // Advance 8 days (exceeding 7-day zombie floor): close & reopen harness so worker lease is fresh, stale history is cut off, while explicit quote recalls 8101
+    await h.close();
+    now += 8 * 24 * 60 * 60 * 1000;
+    h2 = await lifecycleHarness(t, {
+      root: dir,
+      deps: { now: () => now },
+      model: { generate: async () => ({ kind: "reply", segments: ["重新开始聊"] }) },
+    });
+    assert.equal(h2.receive("8105", "今天重新聊聊", ["10002"]), "scheduled");
+    await waitFor(() => h2!.room.store.lifecycleRequests().length === 2 && h2!.room.store.lifecycleRequests()[1]!.status === "completed", "zombie-cutoff-completed");
+    const stalePayload = JSON.parse(h2.prompts[0]!.messages[0].content) as {
+      visibleHistory: Array<{ text: string }>;
+    };
+    assert.ok(!stalePayload.visibleHistory.some(row => row.text.includes("昨晚聊到一半") || row.text.includes("早安呀")));
+
     now += 60_000;
-    assert.equal(h.receive("8104", "补充问一下昨晚那句", ["10002"], { replyToMessageId: "8101" }), "scheduled");
-    await waitFor(() => h!.room.store.lifecycleRequests().length === 2 && h!.room.store.lifecycleRequests()[1]!.status === "completed", "quoted-old-completed");
-    const quotedPayload = JSON.parse(h.prompts[1]!.messages[0].content) as {
+    assert.equal(h2.receive("8104", "补充问一下昨晚那句", ["10002"], { replyToMessageId: "8101" }), "scheduled");
+    await waitFor(() => h2!.room.store.lifecycleRequests().length === 3 && h2!.room.store.lifecycleRequests()[2]!.status === "completed", "quoted-old-completed");
+    const quotedPayload = JSON.parse(h2.prompts[1]!.messages[0].content) as {
       visibleHistory: Array<{ text: string }>;
       quotedMessage?: { text: string; ago?: string };
     };
     assert.ok(!quotedPayload.visibleHistory.some(row => row.text.includes("昨晚聊到一半")));
-    assert.equal(quotedPayload.quotedMessage?.text, "昨晚聊到一半的旧话题一");
-    assert.ok(quotedPayload.quotedMessage?.ago?.includes("小时前"));
+    assert.equal(quotedPayload.quotedMessage?.text, "[redacted:retention]");
+    assert.ok(quotedPayload.quotedMessage?.ago?.includes("天前"));
   } finally {
     await h1.close();
     await h?.close();
+    await h2?.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -6902,7 +6928,7 @@ test("Stage 2 recent image context recalls cached ImageContent on follow-up and 
   }
 });
 
-test("Stage 2 scoped long-term memory: owner-only commands, privacy gating, and prompt injection across >45min overnight gap", async () => {
+test("Stage 2 scoped long-term memory: owner-only commands, privacy gating, and prompt injection across >7d zombie gap", async () => {
   const { RoomMemoryStore } = await import("../src/voice-room/memory.js");
   const root = mkdtempSync(join(tmpdir(), "pa-stage2-memory-"));
   const dbPath = join(root, "room.sqlite");
@@ -6981,8 +7007,8 @@ test("Stage 2 scoped long-term memory: owner-only commands, privacy gating, and 
     await first.room.close();
   }
 
-  // Simulate >45min overnight gap (12 hours later) and process restart
-  currentTime += 12 * 60 * 60 * 1000;
+  // Simulate >7d zombie gap (8 days later) and process restart
+  currentTime += 8 * 24 * 60 * 60 * 1000;
   const second = createHarness();
   try {
     for (const character of checked.characters) second.room.setOnline(character.accountKey, true);
@@ -7015,7 +7041,7 @@ test("Stage 2 scoped long-term memory: owner-only commands, privacy gating, and 
     assert.ok(capturedSystems[0]!.includes("## 长期记忆（跨天事实与偏好）"));
     assert.ok(capturedSystems[0]!.includes("群里每周五晚上九点准时开黑"));
     assert.equal(capturedHistories[0]!.some(text => text.includes("大家晚安")), false,
-      "overnight gap >45min must still isolate old visibleHistory");
+      "zombie gap >7d must isolate old visibleHistory");
 
     // Owner /room forget removes memory so subsequent turns no longer inject it
     const forgetInput = roomInput("99509", "/room forget 开黑");
