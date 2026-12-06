@@ -172,9 +172,10 @@ async function lifecycleHarness(t: TestContext, options: {
   const room = new VoiceRoom(join(root, "room.sqlite"), checkedConfig, deps, { execution: "lifecycle" });
   const wrappedModel = {
     generate: async (prompt: Parameters<RoomLifecycleWorker["model"]["generate"]>[0],
-      signal: AbortSignal, maxChars: number): Promise<RoomLifecycleAnswer> => {
+      signal: AbortSignal, maxChars: number,
+      generateOptions?: Parameters<RoomLifecycleWorker["model"]["generate"]>[3]): Promise<RoomLifecycleAnswer> => {
       prompts.push(prompt);
-      return options.model.generate(prompt, signal, maxChars);
+      return options.model.generate(prompt, signal, maxChars, generateOptions);
     },
   };
   const ambientPlanner = options.ambientPlanner === undefined ? undefined : {
@@ -7320,4 +7321,43 @@ test("startRoomQq rejects non-private listenHost such as 0.0.0.0", async t => {
     }, undefined, undefined, { listenHost: "0.0.0.0" }),
     /room-listen-host-invalid/,
   );
+});
+
+test("L2 direct @ requests provide privacy-gated, anonymized historySearch toolkit without exposing raw QQ IDs", async t => {
+  let capturedToolsCount = -1;
+  let capturedOutcome: import("../src/voice-room/model.js").RoomHistorySearchOutcome | undefined;
+  let tightenPolicyAfterSeed = false;
+  const policy = lifecyclePolicy();
+  const h = await lifecycleHarness(t, {
+    deps: {
+      permitsText: text => policy.permitsText(text) && !(tightenPolicyAfterSeed && text.includes("SENSITIVE_POLICY_TOKEN")),
+    },
+    model: {
+      generate: async (prompt, _signal, _maxChars, options) => {
+        capturedToolsCount = prompt.tools.length;
+        if (options?.historySearch) {
+          capturedOutcome = await options.historySearch.search("WAL 架构", { days: 7, limit: 8 });
+        }
+        return { kind: "reply", segments: ["查到前文了"] };
+      },
+    },
+  });
+
+  // Seed multi-user observed history, including a row later blocked by tightened privacy policy and a /room command
+  assert.equal(h.receive("99801", "之前讨论过 WAL 架构和单写者队列", [], { senderId: "20001" }), "observed");
+  assert.equal(h.receive("99802", "WAL 架构包含后续收紧策略会拦截的 SENSITIVE_POLICY_TOKEN", [], { senderId: "20002" }), "observed");
+  assert.equal(h.receive("99803", "我也觉得 WAL 架构挺稳的", [], { senderId: "20002" }), "observed");
+  assert.equal(h.receive("99804", "/room status", [], { senderId: "10001" }), "control");
+
+  tightenPolicyAfterSeed = true;
+  assert.equal(h.receive("99805", "@Character A 之前聊 WAL 架构来着？", ["10002"], { senderId: "20003" }), "scheduled");
+  await h.room.whenIdle();
+
+  assert.equal(capturedToolsCount, 0, "RoomPrompt.tools must remain []");
+  assert.ok(capturedOutcome, "direct @ turn must receive historySearch toolkit");
+  assert.equal(capturedOutcome.hits.length, 2, "policy-blocked row and /room command must be filtered out");
+  assert.deepEqual(capturedOutcome.hits.map(hit => hit.speaker), ["群友A", "群友B"]);
+  assert.ok(!JSON.stringify(capturedOutcome).includes("20001"));
+  assert.ok(!JSON.stringify(capturedOutcome).includes("20002"));
+  assert.ok(!JSON.stringify(capturedOutcome).includes("SENSITIVE_POLICY_TOKEN"));
 });

@@ -118,6 +118,20 @@ export interface LifecycleSegment {
   readonly state: LifecycleSegmentState;
   readonly reason: string | null;
 }
+export interface RoomHistorySearchOptions {
+  readonly query: string;
+  readonly beforeId?: number;
+  readonly since?: number;
+  readonly limit?: number;
+}
+export interface RoomHistorySearchHit {
+  readonly id: number;
+  readonly speakerType: RoomMessage["speakerType"];
+  readonly speakerId: string;
+  readonly text: string;
+  readonly createdAt: number;
+  readonly medium: NonNullable<RoomMessage["medium"]>;
+}
 export interface LifecycleAttempt {
   readonly attemptId: string;
   readonly segmentId: string;
@@ -3303,6 +3317,54 @@ export class RoomStore {
     return this.db.prepare(`SELECT id,speaker_type AS speakerType,speaker_id AS speakerId,
       account_key AS accountKey,target_id AS targetId,text,platform_id AS platformId,
       created_at AS createdAt,medium FROM room_messages WHERE id=?`).get(id) as unknown as RoomMessage | undefined;
+  }
+  /** Read-only keyword search across active group messages, excluding redacted bodies and /room control commands. */
+  searchHistory(options: RoomHistorySearchOptions): RoomHistorySearchHit[] {
+    if (options.beforeId !== undefined && (!Number.isSafeInteger(options.beforeId) || options.beforeId <= 0)) {
+      throw new Error("room-history-page-invalid");
+    }
+    if (options.since !== undefined && (!Number.isSafeInteger(options.since) || options.since < 0)) {
+      throw new Error("room-history-page-invalid");
+    }
+    const normalized = typeof options.query === "string" ? options.query.trim().replace(/\s+/g, " ") : "";
+    if (!normalized || normalized.length > 200) return [];
+    const terms = normalized.split(" ").filter(Boolean).slice(0, 4);
+    if (!terms.length) return [];
+    const limit = Number.isFinite(options.limit)
+      ? Math.max(1, Math.min(20, Math.floor(options.limit!)))
+      : 8;
+
+    const baseClauses = [
+      "text != ?",
+      "TRIM(text) != ''",
+      "LOWER(TRIM(text)) NOT LIKE '/room%'",
+    ];
+    const baseValues: Array<string | number> = [RETENTION_BODY_REDACTED];
+    if (options.beforeId !== undefined) {
+      baseClauses.push("id < ?");
+      baseValues.push(options.beforeId);
+    }
+    if (options.since !== undefined) {
+      baseClauses.push("created_at >= ?");
+      baseValues.push(options.since);
+    }
+
+    const likePattern = (term: string) => `%${term.replace(/[\\%_]/g, "\\$&")}%`;
+    const runQuery = (combinator: "AND" | "OR"): RoomHistorySearchHit[] => {
+      const termClause = terms.map(() => "LOWER(text) LIKE LOWER(?) ESCAPE '\\'").join(` ${combinator} `);
+      const termValues = terms.map(likePattern);
+      const rows = this.db.prepare(
+        `SELECT id,speaker_type AS speakerType,speaker_id AS speakerId,text,created_at AS createdAt,medium
+         FROM room_messages
+         WHERE ${baseClauses.join(" AND ")} AND (${termClause})
+         ORDER BY id DESC LIMIT ?`,
+      ).all(...baseValues, ...termValues, limit) as unknown as RoomHistorySearchHit[];
+      return rows.reverse();
+    };
+
+    const andRows = runQuery("AND");
+    if (andRows.length > 0 || terms.length === 1) return andRows;
+    return runQuery("OR");
   }
   /** ACK IDs are account-local. Never infer cross-account mappings or fetch quoted bodies. */
   replyTarget(accountKey: string, platformId: string): RoomMessage | undefined {

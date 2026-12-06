@@ -140,13 +140,13 @@ function chronological(messages: readonly RoomMessage[]): RoomMessage[] {
   return [...messages].sort((left, right) => left.id - right.id);
 }
 
-function formatReadableTime(ms: number): string {
+export function formatReadableTime(ms: number): string {
   const date = new Date(ms);
   const pad = (value: number) => String(value).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function formatRelativeAge(nowMs: number, createdAt?: number): string | undefined {
+export function formatRelativeAge(nowMs: number, createdAt?: number): string | undefined {
   if (createdAt === undefined || !Number.isFinite(createdAt)) return undefined;
   const diff = Math.max(0, nowMs - createdAt);
   if (diff < 60_000) return "刚刚";

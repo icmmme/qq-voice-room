@@ -6,10 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ModelConfig } from "../src/config.js";
+import { checkRoomConfig } from "../src/voice-room/config.js";
 import { buildRoomPromptFromPages, ROOM_HISTORY_GAP_MS } from "../src/voice-room/context.js";
 import { parseNaturalLifecycleAnswer, roomLifecycleGenerator } from "../src/voice-room/model.js";
 import { prepareNaturalRoomPrompt } from "../src/voice-room/prompt-render.js";
 import { semanticChunks } from "../src/voice-room/semantic-chunks.js";
+import { RoomStore } from "../src/voice-room/store.js";
 import type { RoomCharacter, RoomLimits, RoomMessage, RoomPrompt } from "../src/voice-room/types.js";
 import { createRoomWebToolkit, type RoomWebToolkit } from "../src/voice-room/web.js";
 
@@ -398,4 +400,204 @@ test("L1 time-gap markers annotate quiet pauses without breaking systemPrompt pr
   };
   assert.deepEqual(parsedCustom.visibleHistory.map(r => r.text), ["@小露 我回来继续调了"]);
   assert.equal(parsedCustom.quotedMessage?.text, "先研究下 WAL 参数");
+});
+
+test("RoomStore.searchHistory supports AND/OR terms, escapes SQL wildcards, and excludes redacted/control rows", () => {
+  const dir = mkdtempSync(join(tmpdir(), "qq-room-search-history-"));
+  try {
+    const cfg = checkRoomConfig({
+      roomId: "search-history-room",
+      groupId: "10000",
+      ownerId: "10001",
+      ingressAccountKey: "account-a",
+      deliveryMode: "text",
+      characters: [
+        { id: "luna", accountKey: "account-a", selfId: "10002", name: "小露", voiceKey: "v-a" },
+        { id: "momo", accountKey: "account-b", selfId: "10003", name: "小墨", voiceKey: "v-b" },
+      ],
+    });
+    const store = new RoomStore(join(dir, "room.sqlite"), cfg);
+    try {
+      const t0 = Date.parse("2026-12-01T10:00:00Z");
+      const msg = (id: string, text: string, senderId = "20001") => ({
+        accountKey: "account-a",
+        selfId: "10002",
+        groupId: "10000",
+        senderId,
+        messageId: id,
+        text,
+        mentions: [] as string[],
+      });
+
+      const oldId = store.appendUser(msg("m1", "十天前聊过的 WAL 参数"), t0);
+      const id2 = store.appendUser(msg("m2", "昨天踩坑 SQLite WAL 模式加 busy_timeout", "20001"), t0 + 8 * 86_400_000);
+      store.appendUser(msg("m3", "/room mode ambient", "10001"), t0 + 8 * 86_400_000 + 1000);
+      store.appendUser(msg("m4", "另外覆盖率到了 %100_test 指标", "20002"), t0 + 8 * 86_400_000 + 2000);
+      const id5 = store.appendUser(msg("m5", "WAL checkpoint 也要注意"), t0 + 8 * 86_400_000 + 3000);
+
+      // Redact m1 (>7d) via retention cleanup
+      const now = t0 + 8 * 86_400_000 + 4000;
+      store.cleanupBodyRetention(now);
+
+      // 1. AND match + excludes [redacted:retention] and /room commands, ascending order
+      const walHits = store.searchHistory({ query: "wal", beforeId: id5 + 1, since: now - 7 * 86_400_000 });
+      assert.deepEqual(walHits.map(h => h.id), [id2, id5]);
+      assert.equal(walHits.some(h => h.id === oldId), false);
+      assert.equal(walHits.some(h => h.text.includes("/room")), false);
+
+      // 2. Two-term AND hit then OR fallback when AND has no match
+      assert.deepEqual(store.searchHistory({ query: "sqlite busy_timeout" }).map(h => h.id), [id2]);
+      const orFallback = store.searchHistory({ query: "busy_timeout checkpoint" });
+      assert.deepEqual(orFallback.map(h => h.id), [id2, id5]);
+
+      // 3. SQL LIKE wildcard escaping (% and _ match literally, not all rows)
+      const pctHits = store.searchHistory({ query: "%100_test" });
+      assert.equal(pctHits.length, 1);
+      assert.ok(pctHits[0]!.text.includes("%100_test"));
+      assert.equal(store.searchHistory({ query: "%100_nope" }).length, 0);
+
+      // 4. beforeId ceiling stops at target id
+      assert.deepEqual(store.searchHistory({ query: "wal", beforeId: id5 }).map(h => h.id), [id2]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("roomLifecycleGenerator executes history_search tool calls with dedup, compaction, and stable prefix cache", async t => {
+  interface RecordedRequest {
+    readonly tools?: Array<{ type: string; function?: { name?: string } }>;
+    readonly messages: Array<{ role: string; content?: unknown }>;
+  }
+  type PlannedResponse =
+    | { readonly kind: "tool-calls"; readonly calls: ReadonlyArray<{ id: string; name: string; arguments: string }> }
+    | { readonly kind: "text"; readonly text: string };
+
+  const requests: RecordedRequest[] = [];
+  let queue: PlannedResponse[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", chunk => chunks.push(chunk as Buffer));
+    req.on("end", () => {
+      requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as RecordedRequest);
+      const next = queue.shift() ?? { kind: "text", text: "好的。" };
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+      const writeChunk = (payload: unknown) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (next.kind === "tool-calls") {
+        writeChunk({
+          id: "c1",
+          object: "chat.completion.chunk",
+          model: "mock-model",
+          choices: [{
+            index: 0,
+            delta: {
+              role: "assistant",
+              tool_calls: next.calls.map((c, idx) => ({
+                index: idx,
+                id: c.id,
+                type: "function",
+                function: { name: c.name, arguments: c.arguments },
+              })),
+            },
+            finish_reason: null,
+          }],
+        });
+        writeChunk({ id: "c1", object: "chat.completion.chunk", model: "mock-model", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+      } else {
+        writeChunk({ id: "c2", object: "chat.completion.chunk", model: "mock-model", choices: [{ index: 0, delta: { role: "assistant", content: next.text }, finish_reason: null }] });
+        writeChunk({ id: "c2", object: "chat.completion.chunk", model: "mock-model", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+      }
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (server.address() as AddressInfo).port;
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+
+  const dataDir = mkdtempSync(join(tmpdir(), "qq-room-hist-tool-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+
+  const cfg: ModelConfig = {
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    modelId: "mock-model",
+    apiKey: "mock-key",
+    contextWindow: 4600,
+    maxTokens: 1024,
+    requestTimeoutMs: 5000,
+  };
+  const generate = roomLifecycleGenerator(cfg, dataDir);
+
+  let searchCount = 0;
+  const historySearch = {
+    search: (query: string) => {
+      searchCount++;
+      return {
+        query,
+        hits: Array.from({ length: 7 }, (_, i) => ({
+          id: 100 + i,
+          speaker: i % 2 === 0 ? "群友A" : "你（小露）",
+          ago: "2天前",
+          time: "2026-12-04 20:00",
+          text: `历史讨论细节#${i}：关于 SQLite WAL 与 busy_timeout 并发队列的实践经验。`.repeat(5),
+        })),
+      };
+    },
+  };
+
+  const makePrompt = (mem: string): RoomPrompt => ({
+    characterId: "luna",
+    accountKey: "account-a",
+    voiceKey: "voice-a",
+    personaHash: "h",
+    targetId: 2,
+    tools: [] as const,
+    systemPrompt: `当前角色：小露\n\n说话直率。\n\n## 长期记忆（跨天事实与偏好）\n${mem}`,
+    messages: [{
+      role: "user",
+      content: JSON.stringify({
+        currentSpeakerId: "luna",
+        currentTime: "2026-12-06 22:00",
+        targetId: 2,
+        visibleHistory: [
+          { id: 2, speakerType: "user", speakerId: "20001", ago: "刚刚", text: "@小露 前几天是不是聊过 WAL？" },
+        ],
+      }),
+    }],
+  });
+
+  // Prefix cache invariant with hasHistorySearch: true
+  const n1 = prepareNaturalRoomPrompt(makePrompt("- [room] 记忆1"), {
+    deep: false, maxSegments: 2, maxChars: 400, hasSearchTools: false, hasFetchTool: false, hasHistorySearch: true,
+  });
+  const n2 = prepareNaturalRoomPrompt(makePrompt("- [room] 记忆2"), {
+    deep: false, maxSegments: 2, maxChars: 400, hasSearchTools: false, hasFetchTool: false, hasHistorySearch: true,
+  });
+  assert.equal(n1.systemPrompt, n2.systemPrompt);
+  assert.ok(n1.systemPrompt.includes("history_search"));
+
+  // Multi-round history_search: dedup + compaction + offline-web support (web === undefined)
+  queue = [
+    { kind: "tool-calls", calls: [{ id: "h1", name: "history_search", arguments: JSON.stringify({ query: "WAL", days: 7 }) }] },
+    { kind: "tool-calls", calls: [{ id: "h1-dup", name: "history_search", arguments: JSON.stringify({ query: "wal", days: 7 }) }] },
+    { kind: "tool-calls", calls: [{ id: "h2", name: "history_search", arguments: JSON.stringify({ query: "checkpoint", days: 7 }) }] },
+    { kind: "text", text: "前几天群里聊过 WAL 和 busy_timeout，建议收口成单写者。" },
+  ];
+  const ans = await generate(makePrompt("- [room] 记忆1"), new AbortController().signal, 1200, {
+    historySearch,
+    deadlineMs: 90_000,
+  });
+  assert.deepEqual(ans, { kind: "reply", segments: ["前几天群里聊过 WAL 和 busy_timeout，建议收口成单写者。"] });
+  assert.equal(searchCount, 2, "duplicate query must reuse dedup guard");
+  assert.ok(requests[0]!.tools?.some(tool => tool.function?.name === "history_search"));
+
+  const dupToolMsg = requests[2]!.messages.filter(m => m.role === "tool")[1]!;
+  assert.equal((JSON.parse(String(dupToolMsg.content)) as { duplicate?: boolean }).duplicate, true);
+
+  const finalToolMsgs = requests[3]!.messages.filter(m => m.role === "tool");
+  const firstCompacted = JSON.parse(String(finalToolMsgs[0]!.content)) as { compacted?: boolean; hits?: unknown[] };
+  assert.equal(firstCompacted.compacted, true, "older history_search toolResult must compact cleanly under tight budget");
+  assert.ok((firstCompacted.hits?.length ?? 0) <= 5);
 });

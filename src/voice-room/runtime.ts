@@ -1,9 +1,9 @@
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { checkRoomConfig, checkClosePolicy, ROOM_CLOSE_POLICY, ROOM_HISTORY_PAGE_LIMIT,
   roomInputId, type CheckedRoomConfig, type RoomClosePolicy } from "./config.js";
-import { buildRoomPromptFromPages, type WebEvidenceItem } from "./context.js";
+import { buildRoomPromptFromPages, formatReadableTime, formatRelativeAge, type WebEvidenceItem } from "./context.js";
 import { RoomStore, type RoomControlMutation, type RoomControlState, type RoomQueuePolicy,
-  type RoomDeliveryObservation, type LifecycleAdmission,
+  type RoomDeliveryObservation, type RoomHistorySearchHit, type LifecycleAdmission,
   type LifecycleAttempt, type LifecycleControlState, type LifecycleDeliveryItem,
   type LifecycleGenerationClaim, type LifecycleRequest } from "./store.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -14,8 +14,8 @@ import { RoomSendError, type RoomCharacter, type RoomConfig, type RoomControlAct
   type RoomDelivery, type RoomParticipationMode, type RoomPrompt } from "./types.js";
 import { estimateTokens } from "../prompting/token-estimate.js";
 import { ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS, ROOM_LIFECYCLE_DEEP_MAX_TOKENS, ROOM_LIFECYCLE_MAX_TOKENS,
-  ROOM_LIFECYCLE_PROTOCOL_RESERVE_TOKENS, RoomModelError, type RoomLifecycleAnswer,
-  type RoomLifecycleGenerateOptions } from "./model.js";
+  ROOM_LIFECYCLE_PROTOCOL_RESERVE_TOKENS, RoomModelError, type RoomHistorySearchItem,
+  type RoomHistorySearchToolkit, type RoomLifecycleAnswer, type RoomLifecycleGenerateOptions } from "./model.js";
 import { dynamicPageTokenBudget, extractPublicUrls, isDeepRequest, WEB_HARD_CHAR_CEILING,
   type RoomWebToolkit } from "./web.js";
 import { fetchRoomImages, type RoomImageFetcher } from "./image.js";
@@ -1142,6 +1142,73 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
       }
     }
   }
+  private createLifecycleHistorySearch(character: RoomCharacter, beforeMessageId: number): RoomHistorySearchToolkit {
+    return {
+      search: (query, opts = {}) => {
+        const now = this.now();
+        const days = typeof opts.days === "number" && Number.isFinite(opts.days)
+          ? Math.max(1, Math.min(7, Math.floor(opts.days)))
+          : 7;
+        const limit = typeof opts.limit === "number" && Number.isFinite(opts.limit)
+          ? Math.max(1, Math.min(12, Math.floor(opts.limit)))
+          : 8;
+        const since = Math.max(0, now - days * 24 * 60 * 60 * 1000);
+        const rawHits = this.store.searchHistory({
+          query,
+          beforeId: beforeMessageId,
+          since,
+          limit: Math.min(20, limit * 2),
+        });
+        const permitted = rawHits.filter(hit => {
+          try {
+            return this.permits(hit.text);
+          } catch {
+            return false;
+          }
+        });
+        const sliced = permitted.slice(-limit);
+        const humanIds: string[] = [];
+        for (const hit of sliced) {
+          if (hit.speakerType !== "bot" && hit.speakerId && !humanIds.includes(hit.speakerId)) {
+            humanIds.push(hit.speakerId);
+          }
+        }
+        const multiHumans = humanIds.length > 1;
+        const humanLabels = new Map<string, string>();
+        humanIds.forEach((id, index) => {
+          const suffix = index < 26 ? String.fromCharCode(65 + index) : String(index + 1);
+          humanLabels.set(id, multiHumans ? `群友${suffix}` : "群友");
+        });
+        const labelHit = (hit: RoomHistorySearchHit): string => {
+          if (hit.speakerType === "bot") {
+            if (hit.speakerId === character.id) return `你（${character.name}）`;
+            const peer = this.config.characters.find(c => c.id === hit.speakerId);
+            return peer?.name || hit.speakerId || "群内角色";
+          }
+          return humanLabels.get(hit.speakerId) ?? "群友";
+        };
+        let textTrimmed = false;
+        const hits: RoomHistorySearchItem[] = sliced.map(hit => {
+          const cleanText = hit.text.replace(/\s+/g, " ").trim();
+          const codePoints = [...cleanText];
+          const clipped = codePoints.length > 300 ? `${codePoints.slice(0, 300).join("")}...` : cleanText;
+          if (clipped !== cleanText) textTrimmed = true;
+          return {
+            id: hit.id,
+            speaker: labelHit(hit),
+            ago: formatRelativeAge(now, hit.createdAt) ?? "较早前",
+            time: formatReadableTime(hit.createdAt),
+            text: clipped,
+          };
+        });
+        return {
+          query,
+          hits,
+          ...(textTrimmed || permitted.length > sliced.length ? { truncated: true } : {}),
+        };
+      },
+    };
+  }
   private async runLifecycleGeneration(claim: LifecycleGenerationClaim, ownerToken: string,
     signal: AbortSignal): Promise<void> {
     const { request, turn, character } = claim;
@@ -1300,6 +1367,9 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
       }
       const remaining = Math.max(1, Math.min(this.config.limits.replyDeadlineMs,
         request.expiresAt - this.now()));
+      const historySearch = request.source === "direct" && target
+        ? this.createLifecycleHistorySearch(character, target.id)
+        : undefined;
       let answer: unknown;
       try {
         answer = await this.callLifecycle(signal, remaining, child => {
@@ -1307,7 +1377,8 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
             ...(deep ? { deep: true, maxSegments } : canAutoSearch ? { maxSegments } : {}),
             ...(request.source === "direct" && this.lifecycleWorker?.web && (deep || canAutoSearch)
               ? { web: this.lifecycleWorker.web } : {}),
-            ...(deep || canAutoSearch ? { deadlineMs: remaining } : {}),
+            ...(historySearch ? { historySearch } : {}),
+            ...(deep || canAutoSearch || historySearch ? { deadlineMs: remaining } : {}),
             ...(fetchedImages.length ? { images: fetchedImages } : {}),
           };
           return Object.keys(generateOptions).length > 0
