@@ -14,6 +14,11 @@ import type { RoomWebToolkit } from "./web.js";
 import type { RoomImageFetcher } from "./image.js";
 import { shouldDeliverAsForwardCard } from "./delivery-policy.js";
 import { formatMemorySummary, parseMemoryCommand, RoomMemoryStore } from "./memory.js";
+import {
+  RoomMemoryDistiller,
+  type MemoryDistillGenerator,
+  type MemoryDistillResult,
+} from "./memory-distiller.js";
 import { buildPrivateQrRescueMessage, readQrCodePng, type QrRescueReason,
   type QrRescueSource } from "./qr-rescue.js";
 import { RoomSendError, type RoomControlAction, type RoomDependencies, type RoomInput,
@@ -62,6 +67,8 @@ export async function startRoomQq(settings: RoomQqSettings,
       web?: RoomWebToolkit;
       imageFetcher?: RoomImageFetcher;
       memoryStore?: RoomMemoryStore;
+      distillMemory?: MemoryDistillGenerator;
+      onMemoryDistilled?: (result: MemoryDistillResult) => void;
     },
   onNotice: (notice: RoomQqNotice) => void = () => {},
   voice?: { synthesize: RoomDependencies["synthesize"] },
@@ -97,6 +104,7 @@ export async function startRoomQq(settings: RoomQqSettings,
   const workerQueue = workerSelected ? checkedWorkerQueue(settings.workerQueue) : undefined;
   const memoryStore = deps.memoryStore
     ?? (workerSelected ? new RoomMemoryStore(settings.dataDir, { permitsText: deps.permitsText, now: deps.now }) : undefined);
+  let memoryDistiller: RoomMemoryDistiller | undefined;
   // Reuse the lifecycle model endpoint through its existing JSON envelope. This
   // keeps production on the same model/config as lifecycle generation and adds
   // no second provider, dependency, config field or test-only entry point.
@@ -169,6 +177,7 @@ export async function startRoomQq(settings: RoomQqSettings,
       ...(deps.web ? { web: deps.web } : {}),
       ...(deps.imageFetcher ? { imageFetcher: deps.imageFetcher } : {}),
       ...(memoryStore ? { memoryStore } : {}),
+      ...(memoryDistiller ? { memoryDistiller } : {}),
       apiTimeoutMs: settings.apiTimeoutMs,
       closePolicy, dispatch: async request => {
         if (closing || request.signal.aborted) throw new RoomSendError("rejected");
@@ -226,6 +235,17 @@ export async function startRoomQq(settings: RoomQqSettings,
     onAmbientParticipation: ({ code, anchorRowId }) => onNotice({ type: "participation", code, anchorRowId }),
     synthesize: voice?.synthesize ?? (async () => { throw new Error("room-voice-unavailable"); }),
   }, { execution: "lifecycle" });
+  if (workerSelected && memoryStore && deps.distillMemory) {
+    memoryDistiller = new RoomMemoryDistiller({
+      dataDir: settings.dataDir,
+      store: room.store,
+      memoryStore,
+      generate: deps.distillMemory,
+      permitsText: deps.permitsText,
+      now: deps.now,
+      onDistilled: deps.onMemoryDistilled,
+    });
+  }
   let workerModes: Pick<RoomQqWorkerStatus, "configuredDeliveryMode" | "effectiveDeliveryMode"> | undefined;
   if (startupModes) {
     try {

@@ -5,6 +5,7 @@ import type { ModelConfig } from "../config.js";
 import { estimateTokens } from "../prompting/token-estimate.js";
 import type { RoomAnswer, RoomPrompt } from "./types.js";
 import { RoomModelDiagnostics, type RoomModelDiagnostic } from "./model-diagnostics.js";
+import type { MemoryDistillGenerator } from "./memory-distiller.js";
 import { prepareNaturalRoomPrompt } from "./prompt-render.js";
 import { semanticChunks } from "./semantic-chunks.js";
 import {
@@ -845,6 +846,41 @@ export function roomWorkerVoiceTranslator(config: ModelConfig, roomDataDir: stri
       if (code === "cancelled") throw new RoomModelError("cancelled");
       throw error;
     }
+  };
+}
+
+/** Lightweight background generator for idle L3/L4 room & member memory distillation. */
+export function roomMemoryDistillGenerator(config: ModelConfig, roomDataDir: string): MemoryDistillGenerator {
+  const maxTokens = 512;
+  const thinking = resolveThinkingPayload(config, false);
+  const getRuntime = createRuntimeAccessor(config, roomDataDir, 1024);
+  return async (systemPrompt: string, userMessage: string, signal: AbortSignal): Promise<string> => {
+    signal.throwIfAborted();
+    const runtime = await getRuntime();
+    signal.throwIfAborted();
+    const model = runtime.getModel("room-provider", config.modelId)!;
+    const result = await runtime.complete(
+      model,
+      {
+        systemPrompt,
+        tools: [],
+        messages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
+      },
+      {
+        signal,
+        timeoutMs: 30_000,
+        maxTokens,
+        maxRetries: 0,
+        onPayload: payload => {
+          if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("room-model-payload");
+          return { ...payload, ...thinking.payload, response_format: { type: "json_object" } };
+        },
+      },
+    );
+    signal.throwIfAborted();
+    if (result.stopReason === "aborted") throw new RoomModelError("cancelled");
+    if (result.stopReason === "error") throw new RoomModelError("request");
+    return extractAssistantText(result.content);
   };
 }
 

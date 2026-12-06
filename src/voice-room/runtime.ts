@@ -35,6 +35,7 @@ import {
   parseMemoryCommand,
   RoomMemoryStore,
 } from "./memory.js";
+import type { RoomMemoryDistiller } from "./memory-distiller.js";
 import { loadRoomSkill, selectRoomSkill } from "./skills.js";
 import {
   AMBIENT_HISTORY_LIMIT,
@@ -76,6 +77,7 @@ export interface RoomLifecycleWorker {
   web?: RoomWebToolkit;
   imageFetcher?: RoomImageFetcher;
   memoryStore?: RoomMemoryStore;
+  memoryDistiller?: RoomMemoryDistiller;
   ambientPlanner?: RoomAmbientPlanner;
   apiTimeoutMs: number;
   closePolicy?: Partial<RoomClosePolicy>;
@@ -160,6 +162,7 @@ export class VoiceRoom {
   private readonly recentImageCounts = new Map<number, { readonly count: number; readonly createdAt: number }>();
   private readonly lifecycleControlFeedback = new Map<string, string>();
   private memoryStore?: RoomMemoryStore;
+  private memoryDistiller?: RoomMemoryDistiller;
   private readonly lifecycleGenerationTasks = new Set<Promise<void>>();
   private readonly ambientTimers = new Set<ReturnType<typeof setTimeout>>();
   private ambientPlan?: { readonly controller: AbortController; readonly promise: Promise<void> };
@@ -488,6 +491,9 @@ export class VoiceRoom {
           : quotedCharacter && selectedCharacterIds.length ? "quoted_direct" : null,
         enqueue: selectedCharacterIds.length > 0, deliveryMode, policy,
       });
+      if (admitted.messageRowId !== undefined) {
+        this.memoryDistiller?.notifyActivity(this.now());
+      }
       if (admitted.messageRowId !== undefined && input.images?.length) {
         const imageTimestamp = this.now();
         this.rememberImageCount(admitted.messageRowId, input.images.length, imageTimestamp);
@@ -561,6 +567,7 @@ export class VoiceRoom {
     this.closePolicy = checkClosePolicy(options.closePolicy);
     this.lifecycleWorker = options;
     if (options.memoryStore !== undefined) this.memoryStore = options.memoryStore;
+    if (options.memoryDistiller !== undefined) this.memoryDistiller = options.memoryDistiller;
     this.store.setLifecyclePauseListener(paused => this.onLifecyclePauseChange(paused));
     this.store.beginDeliveryExecution();
     const fence = {};
@@ -2040,6 +2047,7 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
     this.lifecycleWakeRequested = false;
     this.lifecycleDeliveryWakeRequested = false;
     this.stopLifecycleLease();
+    this.memoryDistiller?.stop();
     this.stopLifecycleRetention();
     try { this.store.cancelLifecycleAll("lifecycle_fault", this.now()); }
     catch { /* The control fence below remains fail-closed. */ }
@@ -2071,6 +2079,7 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
     this.workerPhase = "closing";
     this.stopLifecycleLease();
     this.stopLifecycleRetention();
+    this.memoryDistiller?.stop();
     this.closePromise = (async () => {
       try { await this.startupPromise?.catch(() => {}); }
       finally {
@@ -2093,6 +2102,7 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
     this.lifecycleWakeRequested = false;
     this.lifecycleDeliveryWakeRequested = false;
     this.stopLifecycleLease();
+    this.memoryDistiller?.stop();
     this.stopLifecycleRetention();
     const observeUntil = Date.now() + worker.apiTimeoutMs;
     this.receiptDrainDeadline = observeUntil + this.closePolicy.drainMs;

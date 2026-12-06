@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { checkRoomConfig } from "../src/voice-room/config.js";
 import { checkPublicPersonas, readRoomModelConfig, readRoomQqSettings, RoomWorkerDeliveryError,
   workerDeliveryModes } from "../src/voice-room/qq-config.js";
-import { hasVisionModel, roomLifecycleGenerator, roomWorkerVoiceTranslator,
+import { hasVisionModel, roomLifecycleGenerator, roomMemoryDistillGenerator, roomWorkerVoiceTranslator,
   ROOM_LIFECYCLE_DEEP_MAX_TOKENS, ROOM_MODEL_ROUND_TIMEOUT_MS } from "../src/voice-room/model.js";
 import { createRoomWebToolkit } from "../src/voice-room/web.js";
 import { createRoomImageFetcher } from "../src/voice-room/image.js";
@@ -102,6 +102,8 @@ async function main() {
       web,
       imageFetcher: createRoomImageFetcher({ timeoutMs: model.webTimeoutMs }),
       memoryStore,
+      distillMemory: roomMemoryDistillGenerator(model, settings.dataDir),
+      onMemoryDistilled: result => console.log(JSON.stringify({ type: "memory-distilled", ...result })),
       lifecycleModel: {
         visionCapable: hasVisionModel(model),
         generate: roomLifecycleGenerator({ ...model, contextWindow: room.limits.contextTokens },
