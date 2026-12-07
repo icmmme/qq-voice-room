@@ -1,5 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import satori from "satori";
 import { Resvg } from "@resvg/resvg-js";
 import {
@@ -765,6 +769,50 @@ export async function renderDailyDigestCards(
   const card1 = await renderDigestTermCard(payload, 0, fonts);
   const card2 = await renderDigestTermCard(payload, 1, fonts);
   return Object.freeze([card1, card2]) as readonly [Buffer, Buffer];
+}
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Renders both cards inside a short-lived Node subprocess so Satori/Resvg font and WASM heaps
+ * are reclaimed immediately by the OS without blocking the main QQ event loop or inflating RSS.
+ */
+export async function renderDailyDigestCardsInSubprocess(
+  payload: DailyDigestPayload,
+  options: {
+    readonly regularPath?: string;
+    readonly boldPath?: string;
+    readonly dataDir?: string;
+    readonly timeoutMs?: number;
+  } = {},
+): Promise<readonly [Buffer, Buffer]> {
+  const workDir = mkdtempSync(join(tmpdir(), "voiceroom-digest-render-"));
+  try {
+    const jobPath = join(workDir, "job.json");
+    const out1Path = join(workDir, "card-1.png");
+    const out2Path = join(workDir, "card-2.png");
+    writeFileSync(
+      jobPath,
+      JSON.stringify({
+        payload,
+        regularPath: options.regularPath,
+        boldPath: options.boldPath,
+        dataDir: options.dataDir,
+      }),
+      "utf8",
+    );
+    const workerPath = fileURLToPath(new URL("./digest-render-worker.js", import.meta.url));
+    await execFileAsync(process.execPath, [workerPath, jobPath, out1Path, out2Path], {
+      timeout: options.timeoutMs ?? 60_000,
+      windowsHide: true,
+      maxBuffer: 256 * 1024,
+    });
+    return Object.freeze([readFileSync(out1Path), readFileSync(out2Path)]) as readonly [Buffer, Buffer];
+  } finally {
+    try {
+      rmSync(workDir, { recursive: true, force: true });
+    } catch { /* Best-effort temp cleanup. */ }
+  }
 }
 
 /** Formats the outside opening summary and inside forward-bundle text nodes for QQ delivery. */

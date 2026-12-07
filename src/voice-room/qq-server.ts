@@ -25,7 +25,7 @@ import type {
   DigestGenerateResult,
   DigestGenerationContext,
 } from "./digest-generator.js";
-import { formatDigestMessages, renderDailyDigestCards } from "./digest-render.js";
+import { formatDigestMessages, renderDailyDigestCardsInSubprocess } from "./digest-render.js";
 import { DigestStore } from "./digest-store.js";
 import { RoomDigestScheduler, type DigestNotice } from "./digest-scheduler.js";
 import { buildPrivateQrRescueMessage, readQrCodePng, type QrRescueReason,
@@ -275,7 +275,7 @@ export async function startRoomQq(settings: RoomQqSettings,
   if (workerSelected && deps.digestConfig?.enabled && deps.digestGenerator) {
     const digestConfig = deps.digestConfig;
     const digestStore = new DigestStore(settings.dataDir);
-    const renderCards = deps.digestRenderer ?? (payload => renderDailyDigestCards(payload, {
+    const renderCards = deps.digestRenderer ?? (payload => renderDailyDigestCardsInSubprocess(payload, {
       regularPath: digestConfig.fontRegularPath,
       boldPath: digestConfig.fontBoldPath,
       dataDir: settings.dataDir,

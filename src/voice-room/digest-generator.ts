@@ -462,7 +462,7 @@ export function createDailyDigestGenerator(options: {
   readonly retryDelayMs?: number;
 }): (ctx: DigestGenerationContext, signal: AbortSignal) => Promise<DigestGenerateResult> {
   const fetchFn = options.fetchImpl ?? fetch;
-  const retryDelayMs = options.retryDelayMs ?? 5000;
+  const retryDelayMs = options.retryDelayMs ?? 3000;
 
   const callEndpointOnce = async (
     endpoint: EndpointSpec,
@@ -475,10 +475,13 @@ export function createDailyDigestGenerator(options: {
     }
     const controller = new AbortController();
     let timedOut = false;
+    const attemptTimeoutMs = endpoint.isAiStudio
+      ? Math.min(options.config.timeoutMs, 75_000)
+      : options.config.timeoutMs;
     const timeout = setTimeout(() => {
       timedOut = true;
       controller.abort(new Error("digest-attempt-timeout"));
-    }, options.config.timeoutMs);
+    }, attemptTimeoutMs);
     const onParentAbort = () => controller.abort(parentSignal.reason);
     parentSignal.addEventListener("abort", onParentAbort, { once: true });
 
@@ -542,7 +545,7 @@ export function createDailyDigestGenerator(options: {
         ...dedicated,
         isAiStudio: new URL(dedicated.baseUrl).hostname === "generativelanguage.googleapis.com",
       };
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const raw = await callEndpointOnce(spec, systemPrompt, userPrompt, signal);
           const payload = parseDailyDigestPayload(raw, ctx, options.permitsText);
@@ -553,13 +556,13 @@ export function createDailyDigestGenerator(options: {
           }
           const timedOut = error instanceof DigestGenerationError && error.message === "timeout";
           dedicatedFailureTag = summarizeAttemptFailure(error, timedOut);
-          const shouldRetry = attempt < 2 && (
+          const shouldRetry = attempt === 0 && (
             timedOut
             || (error instanceof EndpointHttpError && isRetryableStatus(error.status))
             || (!(error instanceof EndpointHttpError) && !(error instanceof DigestGenerationError))
           );
           if (shouldRetry) {
-            await abortableDelay(retryDelayMs * (attempt + 1), signal);
+            await abortableDelay(retryDelayMs, signal);
             continue;
           }
           break;

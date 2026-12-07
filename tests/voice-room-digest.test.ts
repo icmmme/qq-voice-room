@@ -19,7 +19,11 @@ import {
   type DailyDigestPayload,
   type DigestGenerationContext,
 } from "../src/voice-room/digest-generator.js";
-import { formatDigestMessages, renderDailyDigestCards } from "../src/voice-room/digest-render.js";
+import {
+  formatDigestMessages,
+  renderDailyDigestCards,
+  renderDailyDigestCardsInSubprocess,
+} from "../src/voice-room/digest-render.js";
 import { RoomDigestScheduler, zonedDateParts } from "../src/voice-room/digest-scheduler.js";
 import { DigestStore } from "../src/voice-room/digest-store.js";
 import { RoomMemoryStore } from "../src/voice-room/memory.js";
@@ -97,7 +101,7 @@ test("readRoomDigestConfig handles defaults, AI Studio auto-enable, placeholders
   assert.equal(defaults.hour, 8);
   assert.equal(defaults.minute, 0);
   assert.equal(defaults.timeZone, "Asia/Shanghai");
-  assert.equal(defaults.thinkingEffort, "medium");
+  assert.equal(defaults.thinkingEffort, "low");
   assert.deepEqual(defaults.domains, DEFAULT_DIGEST_DOMAINS);
   assert.equal(defaults.dedicated, undefined);
 
@@ -259,8 +263,8 @@ test("createDailyDigestGenerator retries 429/503 up to 2 times, sets token budge
   const fellBack = await generator2(ctx, new AbortController().signal);
   assert.equal(fellBack.providerUsed, "fallback");
   assert.equal(fellBack.modelId, "primary-model");
-  assert.equal(calls.length, 4); // 3 dedicated attempts + 1 fallback
-  assert.equal(calls[3]!.maxTokens, 8192);
+  assert.equal(calls.length, 3); // 2 dedicated attempts + 1 fallback
+  assert.equal(calls[2]!.maxTokens, 8192);
 
   // Both failing must throw combined diagnostic without leaking keys
   const failFetch = (async (input: string | URL | Request) => {
@@ -338,6 +342,17 @@ test("renderDailyDigestCards renders two 1560px wide PNG buffers with CJK typogr
   assert.ok(formatted.openingText.includes("核心术语甲"));
   assert.ok(formatted.introNodeText.includes("一句话"));
   assert.ok(formatted.promptsNodeText.includes("Prompt"));
+});
+
+test("renderDailyDigestCardsInSubprocess isolates rendering into a child process and returns two 1560px PNGs", async () => {
+  const payload = samplePayload();
+  const cards = await renderDailyDigestCardsInSubprocess(payload);
+  assert.equal(cards.length, 2);
+  for (const buf of cards) {
+    const dim = pngDimensions(buf);
+    assert.equal(dim.width, 1560);
+    assert.ok(dim.height > 800);
+  }
 });
 
 test("RoomDigestScheduler enforces 08:00 Asia/Shanghai, offline pending queue, reconnect replay, and room memory", async t => {
