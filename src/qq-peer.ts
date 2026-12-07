@@ -181,8 +181,8 @@ export class QqPeer {
     // Include callbacks accepted before the fence but still queued behind an earlier write.
     return Promise.allSettled([...this.pendingObservations]).then(() => {});
   }
-  request(action: "send_private_msg" | "send_group_msg", params: Record<string, unknown>): Promise<string> {
-    if (!this.open || this.socket.bufferedAmount > 1024 * 1024) return Promise.reject(new QqApiError("disconnected"));
+  request(action: "send_private_msg" | "send_group_msg" | "send_group_forward_msg", params: Record<string, unknown>): Promise<string> {
+    if (!this.open || this.socket.bufferedAmount > 4 * 1024 * 1024) return Promise.reject(new QqApiError("disconnected"));
     const echo = randomUUID();
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => this.take(echo)?.reject(new QqApiError("api-timeout")), this.timeoutMs);

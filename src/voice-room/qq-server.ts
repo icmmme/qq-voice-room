@@ -19,6 +19,15 @@ import {
   type MemoryDistillGenerator,
   type MemoryDistillResult,
 } from "./memory-distiller.js";
+import type { RoomDigestConfig } from "./digest-config.js";
+import type {
+  DailyDigestPayload,
+  DigestGenerateResult,
+  DigestGenerationContext,
+} from "./digest-generator.js";
+import { formatDigestMessages, renderDailyDigestCards } from "./digest-render.js";
+import { DigestStore } from "./digest-store.js";
+import { RoomDigestScheduler, type DigestNotice } from "./digest-scheduler.js";
 import { buildPrivateQrRescueMessage, readQrCodePng, type QrRescueReason,
   type QrRescueSource } from "./qr-rescue.js";
 import { RoomSendError, type RoomControlAction, type RoomDependencies, type RoomInput,
@@ -69,6 +78,11 @@ export async function startRoomQq(settings: RoomQqSettings,
       memoryStore?: RoomMemoryStore;
       distillMemory?: MemoryDistillGenerator;
       onMemoryDistilled?: (result: MemoryDistillResult) => void;
+      digestConfig?: RoomDigestConfig;
+      digestFallbackModelId?: string;
+      digestGenerator?: (ctx: DigestGenerationContext, signal: AbortSignal) => Promise<DigestGenerateResult>;
+      digestRenderer?: (payload: DailyDigestPayload) => Promise<readonly [Buffer, Buffer]>;
+      onDigestNotice?: (notice: DigestNotice) => void;
     },
   onNotice: (notice: RoomQqNotice) => void = () => {},
   voice?: { synthesize: RoomDependencies["synthesize"] },
@@ -81,6 +95,7 @@ export async function startRoomQq(settings: RoomQqSettings,
     listenHost?: string;
     qrRescueSources?: ReadonlyMap<string, QrRescueSource>;
     readQrCode?: (source: QrRescueSource) => Promise<Buffer | null>;
+    digestCheckIntervalMs?: number;
   } = {}) {
   const listenHost = resolveListenHost(options.listenHost);
   const testMode = settings.apiTimeoutMs <= 1000;
@@ -160,6 +175,7 @@ export async function startRoomQq(settings: RoomQqSettings,
   let startupFallbackTimer: ReturnType<typeof setTimeout> | undefined;
   let closing = false, closePromise: Promise<void> | undefined;
   let workerStarted = false;
+  let digestScheduler: RoomDigestScheduler | undefined;
   const clearTimerMap = (timers: Map<string, ReturnType<typeof setTimeout>>, key?: string) => {
     if (key !== undefined) {
       const existing = timers.get(key);
@@ -173,6 +189,7 @@ export async function startRoomQq(settings: RoomQqSettings,
     if (!workerSelected || workerStarted || closing) return;
     workerStarted = true;
     if (startupFallbackTimer) { clearTimeout(startupFallbackTimer); startupFallbackTimer = undefined; }
+    digestScheduler?.notifyPeerOnline();
     void room.startLifecycleProductionWorker({ model: deps.lifecycleModel!, ambientPlanner,
       ...(deps.web ? { web: deps.web } : {}),
       ...(deps.imageFetcher ? { imageFetcher: deps.imageFetcher } : {}),
@@ -244,6 +261,62 @@ export async function startRoomQq(settings: RoomQqSettings,
       permitsText: deps.permitsText,
       now: deps.now,
       onDistilled: deps.onMemoryDistilled,
+    });
+  }
+  const findHealthyDigestPeer = () => {
+    for (const character of config.characters) {
+      const candidate = peers.get(character.accountKey);
+      if (candidate?.open && !zombieOfflineAccounts.has(character.accountKey)) {
+        return { peer: candidate, character };
+      }
+    }
+    return undefined;
+  };
+  if (workerSelected && deps.digestConfig?.enabled && deps.digestGenerator) {
+    const digestConfig = deps.digestConfig;
+    const digestStore = new DigestStore(settings.dataDir);
+    const renderCards = deps.digestRenderer ?? (payload => renderDailyDigestCards(payload, {
+      regularPath: digestConfig.fontRegularPath,
+      boldPath: digestConfig.fontBoldPath,
+      dataDir: settings.dataDir,
+    }));
+    digestScheduler = new RoomDigestScheduler({
+      config: digestConfig,
+      fallbackModelId: deps.digestFallbackModelId ?? "primary",
+      store: digestStore,
+      generate: deps.digestGenerator,
+      renderCards,
+      canDeliver: () => !closing && workerStarted && Boolean(findHealthyDigestPeer()),
+      deliver: async (payload, cards) => {
+        const target = findHealthyDigestPeer();
+        if (!target) throw new RoomSendError("rejected");
+        const { openingText, introNodeText, promptsNodeText } = formatDigestMessages(payload);
+        if (!deps.permitsText(openingText) || !deps.permitsText(introNodeText) || !deps.permitsText(promptsNodeText)) {
+          throw new Error("digest-privacy-rejected");
+        }
+        await target.peer.request("send_group_msg", {
+          group_id: Number(config.groupId),
+          message: [{ type: "text", data: { text: openingText } }],
+          auto_escape: true,
+        });
+        const makeNode = (content: unknown[]) => ({
+          type: "node",
+          data: { uin: target.character.selfId, name: target.character.name, content },
+        });
+        await target.peer.request("send_group_forward_msg", {
+          group_id: Number(config.groupId),
+          messages: [
+            makeNode([{ type: "text", data: { text: introNodeText } }]),
+            makeNode([{ type: "image", data: { file: `base64://${cards[0].toString("base64")}` } }]),
+            makeNode([{ type: "image", data: { file: `base64://${cards[1].toString("base64")}` } }]),
+            makeNode([{ type: "text", data: { text: promptsNodeText } }]),
+          ],
+        });
+      },
+      memoryStore,
+      now: deps.now,
+      checkIntervalMs: options.digestCheckIntervalMs,
+      onNotice: deps.onDigestNotice,
     });
   }
   let workerModes: Pick<RoomQqWorkerStatus, "configuredDeliveryMode" | "effectiveDeliveryMode"> | undefined;
@@ -361,6 +434,47 @@ export async function startRoomQq(settings: RoomQqSettings,
               : "未能读取到有效二维码图片或私聊发送失败，请检查容器日志或稍后重试。";
             if (deps.permitsText(reply)) void acknowledge(accountKey, reply);
           })();
+          return;
+        }
+        const digestCmd = /^\/room\s+digest(?:\s+(status|now|force))?$/.exec(trimmed);
+        if (digestCmd) {
+          const sub = digestCmd[1] ?? "status";
+          if (sub === "status") {
+            if (!digestScheduler) {
+              const msg = "每日词卡未启用（可配置 DIGEST_API_KEY 或设置 DIGEST_ENABLED=true）。";
+              if (deps.permitsText(msg)) void acknowledge(accountKey, msg);
+              return;
+            }
+            const st = digestScheduler.statusSnapshot();
+            const todayLabel = st.todayStatus === "sent"
+              ? "今日已发送"
+              : st.todayStatus === "pending_send"
+                ? "今日待补发"
+                : "今日未生成";
+            const summary = `每日词卡：${st.enabled ? "已开启" : "未开启"}｜时间 ${st.schedule} (${st.timeZone})｜模型 ${st.modelId}(${st.modelMode})｜${todayLabel}｜累计 ${st.totalSent} 期｜领域：${st.domains.join(" / ")}`;
+            if (deps.permitsText(summary)) void acknowledge(accountKey, summary);
+            return;
+          }
+          if (!digestScheduler) {
+            const msg = "每日词卡尚未启用，请先配置 DIGEST_API_KEY 或设置 DIGEST_ENABLED=true。";
+            if (deps.permitsText(msg)) void acknowledge(accountKey, msg);
+            return;
+          }
+          const force = sub === "force";
+          void acknowledge(accountKey, force
+            ? "正在强制重新生成并发送今日词卡，请稍候（约 20~60 秒）..."
+            : "正在生成并发送今日词卡，请稍候（约 20~60 秒）...");
+          void digestScheduler.triggerNow({ force }).then(result => {
+            if (result.kind === "already_sent") {
+              void acknowledge(accountKey, `今日（${result.date}）词卡已发送过；如需重新生成请发送 /room digest force。`, false);
+            } else if (result.kind === "busy") {
+              void acknowledge(accountKey, "今日词卡正在生成中，请稍后再试。", false);
+            } else if (result.kind === "worker_not_ready" || result.kind === "generated_pending") {
+              void acknowledge(accountKey, `今日（${result.date}）词卡已生成并暂存，待账号恢复在线后自动发送。`, false);
+            } else if (result.kind === "failed") {
+              void acknowledge(accountKey, `今日词卡生成失败：${result.reason}`, false);
+            }
+          });
           return;
         }
         const memoryFeedback = room.consumeMemoryControlFeedback(input);
@@ -490,6 +604,7 @@ export async function startRoomQq(settings: RoomQqSettings,
       }
       notice("connected", "account-online");
       publishWorkerStatus();
+      if (workerStarted) digestScheduler?.notifyPeerOnline();
       ws.once("close", () => {
         if (peers.get(account.accountKey) !== peer) return;
         peers.delete(account.accountKey);
@@ -537,6 +652,7 @@ export async function startRoomQq(settings: RoomQqSettings,
     await new Promise<void>((resolve, reject) => { server.once("error", reject);
       server.listen(settings.port, listenHost, () => { server.off("error", reject); resolve(); }); });
   } catch (error) { sockets.close(); await room.close(); throw error; }
+  digestScheduler?.start();
   publishWorkerStatus();
   const runLivenessProbe = async () => {
     if (closing) return;
@@ -593,7 +709,7 @@ export async function startRoomQq(settings: RoomQqSettings,
     control: (action: RoomControlAction, input: RoomInput, mode?: RoomParticipationMode) => room.handleControl(action, input, mode),
     close(): Promise<void> {
       return closePromise ??= (async () => {
-        closing = true; clearInterval(poll); clearInterval(heartbeat);
+        closing = true; digestScheduler?.stop(); clearInterval(poll); clearInterval(heartbeat);
         if (livenessTimer) clearInterval(livenessTimer);
         clearTimerMap(disconnectTimers); clearTimerMap(offlineAlertTimers); clearTimerMap(pendingFailoverTimers);
         if (startupFallbackTimer) { clearTimeout(startupFallbackTimer); startupFallbackTimer = undefined; }

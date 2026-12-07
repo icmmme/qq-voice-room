@@ -429,6 +429,7 @@ export class VoiceRoom {
       }
       if (/^\/room\s+status$/.test(text)) return "control";
       if (/^\/room\s+qr$/.test(text)) return "control";
+      if (/^\/room\s+digest(?:\s+(status|now|force))?$/.test(text)) return "control";
       if (/^\/room\s+stop$/.test(text)) {
         try {
           const result = this.store.stopLifecycleByControl(

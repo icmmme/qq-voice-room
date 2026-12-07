@@ -13,6 +13,8 @@ import { RoomMemoryStore } from "../src/voice-room/memory.js";
 import { readFishConfig, fishSynthesizer, FishTtsError } from "../src/voice-room/fish.js";
 import { activateRoomProxy, discoverRoomProxy, RoomProxyError } from "../src/voice-room/proxy.js";
 import { calculateContextBudget, selectRoomContextWindow } from "../src/prompting/context-budget.js";
+import { readRoomDigestConfig } from "../src/voice-room/digest-config.js";
+import { createDailyDigestGenerator } from "../src/voice-room/digest-generator.js";
 
 async function main() {
   const [action, ...args] = process.argv.slice(2);
@@ -24,10 +26,13 @@ async function main() {
   const settings = readRoomQqSettings(resolve(file));
   checkPublicPersonas(settings);
   const model = readRoomModelConfig();
+  const digestConfig = readRoomDigestConfig(process.env);
   const fish = readFishConfig(process.env, settings.room);
   const deliveryModes = workerDeliveryModes(settings.room.deliveryMode, fish !== null);
-  const policy = roomPublicPolicy(settings, model, resolve(file), fish
-    ? [fish.apiKey, fish.baseUrl, ...fish.voices.map(v => v.referenceId)] : []);
+  const policy = roomPublicPolicy(settings, model, resolve(file), [
+    ...(fish ? [fish.apiKey, fish.baseUrl, ...fish.voices.map(v => v.referenceId)] : []),
+    ...(digestConfig.dedicated ? [digestConfig.dedicated.apiKey, digestConfig.dedicated.baseUrl] : []),
+  ]);
   for (const c of settings.room.characters) policy.persona(c);
   const memoryStore = new RoomMemoryStore(settings.dataDir, { permitsText: policy.permitsText });
   const memoryEntryCount = memoryStore.list().length;
@@ -76,6 +81,9 @@ async function main() {
     visionMode: model.visionModelId ? "dedicated" : model.modelSupportsVision !== false ? "primary" : "disabled",
     providerRetry: "none",
     memoryEntryCount,
+    digestEnabled: digestConfig.enabled,
+    digestSchedule: `${String(digestConfig.hour).padStart(2, "0")}:${String(digestConfig.minute).padStart(2, "0")} ${digestConfig.timeZone}`,
+    digestModel: digestConfig.dedicated?.modelId ?? model.modelId,
   };
   const proxy = discoverRoomProxy();
   const bypassWarning = proxy.summary.ignoredBypassRuleCount
@@ -104,6 +112,14 @@ async function main() {
       memoryStore,
       distillMemory: roomMemoryDistillGenerator(model, settings.dataDir),
       onMemoryDistilled: result => console.log(JSON.stringify({ type: "memory-distilled", ...result })),
+      digestConfig,
+      digestFallbackModelId: model.modelId,
+      digestGenerator: createDailyDigestGenerator({
+        config: digestConfig,
+        fallbackModel: model,
+        permitsText: policy.permitsText,
+      }),
+      onDigestNotice: result => console.log(JSON.stringify({ type: "daily-digest", ...result })),
       lifecycleModel: {
         visionCapable: hasVisionModel(model),
         generate: roomLifecycleGenerator({ ...model, contextWindow: room.limits.contextTokens },

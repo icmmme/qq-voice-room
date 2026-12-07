@@ -1,0 +1,566 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { WebSocket } from "ws";
+import { checkRoomConfig } from "../src/voice-room/config.js";
+import {
+  DEFAULT_AI_STUDIO_BASE_URL,
+  DEFAULT_DIGEST_DOMAINS,
+  DEFAULT_DIGEST_MODEL_ID,
+  readRoomDigestConfig,
+} from "../src/voice-room/digest-config.js";
+import {
+  buildDigestPrompts,
+  createDailyDigestGenerator,
+  parseDailyDigestPayload,
+  sanitizeDigestSvg,
+  type DailyDigestPayload,
+  type DigestGenerationContext,
+} from "../src/voice-room/digest-generator.js";
+import { formatDigestMessages, renderDailyDigestCards } from "../src/voice-room/digest-render.js";
+import { RoomDigestScheduler, zonedDateParts } from "../src/voice-room/digest-scheduler.js";
+import { DigestStore } from "../src/voice-room/digest-store.js";
+import { RoomMemoryStore } from "../src/voice-room/memory.js";
+import { startRoomQq } from "../src/voice-room/qq-server.js";
+
+function sampleModelJson(domain0: string, domain1: string, suffix = ""): string {
+  return JSON.stringify({
+    themeTitle: `结构与节奏的配合${suffix}`,
+    openingSummary: `今天带来「核心术语甲${suffix}」和「核心术语乙${suffix}」，分别解决构图聚焦和异步抗压。`,
+    terms: [
+      {
+        domain: domain0,
+        termZh: `核心术语甲${suffix}`,
+        termEn: `Concept Alpha ${suffix || "One"}`,
+        oneLiner: "一句话讲明白这个视觉控制概念。",
+        keyMetrics: [
+          { value: "指标 1", label: "核心判据说明一" },
+          { value: "指标 2", label: "核心判据说明二" },
+          { value: "指标 3", label: "核心判据说明三" },
+        ],
+        whyItExists: "没有它时画面缺少秩序，用户不知道第一眼看哪里。",
+        useCases: ["评审画面构图与视觉焦点", "给设计师或 AI 提出明确改造要求"],
+        exampleCaption: "左图散乱堆砌，右图通过主次留白一眼聚焦。",
+        svgDiagram: `<svg viewBox="0 0 680 260"><rect x="20" y="20" width="640" height="220" rx="8" fill="#FFFFFF" stroke="#E7E5E4"/><text x="340" y="135" text-anchor="middle" font-size="18" fill="#1C1917">示例图解甲</text></svg>`,
+        confusedWith: [
+          { term: "相近概念A", difference: "前者管视线落点顺序，后者只管元素对齐。" },
+        ],
+        commonMistakes: ["把所有按钮都标成高饱和主色，导致没有重点。"],
+        promptTemplate: "“请按主次权重拉开三层视觉落点，保留唯一强焦点。”",
+      },
+      {
+        domain: domain1,
+        termZh: `核心术语乙${suffix}`,
+        termEn: `Concept Beta ${suffix || "Two"}`,
+        oneLiner: "一句话讲明白这个架构稳定性概念。",
+        keyMetrics: [
+          { value: "阈值上限", label: "超过即触发保护机制" },
+          { value: "零无界队列", label: "避免积压打爆内存" },
+          { value: "快速降级", label: "保住主链路可用性" },
+        ],
+        whyItExists: "上游流量突增或下游变慢时，防止雪崩拖垮整条链路。",
+        useCases: ["控制高并发异步任务积压", "保护下游数据库与第三方 API"],
+        exampleCaption: "当下游消费变慢时，限流闸口先蓄水再按固定速率放行。",
+        svgDiagram: `<svg viewBox="0 0 680 260"><rect x="30" y="40" width="220" height="180" fill="#EFF6FF" stroke="#1D4ED8"/><text x="140" y="135" text-anchor="middle" font-size="16" fill="#1D4ED8">上游请求</text></svg>`,
+        confusedWith: [
+          { term: "相近概念B", difference: "前者主动丢弃或排队保护系统，后者只是事后报错。" },
+        ],
+        commonMistakes: ["只加无界队列不设上限，最终把内存打爆。"],
+        promptTemplate: "“为该异步出口加上有界队列与背压阈值，超过上限快速降级。”",
+      },
+    ],
+  });
+}
+
+function samplePayload(date = "2026-12-07", domain0 = "美术设计", domain1 = "前端 UI/UX 设计"): DailyDigestPayload {
+  const ctx: DigestGenerationContext = {
+    date,
+    targetDomains: [domain0, domain1],
+    coveredTerms: [],
+  };
+  return parseDailyDigestPayload(sampleModelJson(domain0, domain1), ctx);
+}
+
+function pngDimensions(buf: Buffer): { width: number; height: number } {
+  assert.equal(buf.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+  return {
+    width: buf.readUInt32BE(16),
+    height: buf.readUInt32BE(20),
+  };
+}
+
+test("readRoomDigestConfig handles defaults, AI Studio auto-enable, placeholders, and validation", () => {
+  const defaults = readRoomDigestConfig({});
+  assert.equal(defaults.enabled, false);
+  assert.equal(defaults.hour, 8);
+  assert.equal(defaults.minute, 0);
+  assert.equal(defaults.timeZone, "Asia/Shanghai");
+  assert.deepEqual(defaults.domains, DEFAULT_DIGEST_DOMAINS);
+  assert.equal(defaults.dedicated, undefined);
+
+  const placeholderIgnored = readRoomDigestConfig({
+    DIGEST_API_KEY: "replace-with-your-api-key",
+  });
+  assert.equal(placeholderIgnored.enabled, false);
+  assert.equal(placeholderIgnored.dedicated, undefined);
+
+  const aiStudio = readRoomDigestConfig({
+    DIGEST_API_KEY: "test-aistudio-key-123456",
+  });
+  assert.equal(aiStudio.enabled, true);
+  assert.equal(aiStudio.dedicated?.baseUrl, DEFAULT_AI_STUDIO_BASE_URL);
+  assert.equal(aiStudio.dedicated?.modelId, DEFAULT_DIGEST_MODEL_ID);
+  assert.equal(aiStudio.dedicated?.apiKey, "test-aistudio-key-123456");
+
+  const disabledOverride = readRoomDigestConfig({
+    DIGEST_API_KEY: "test-aistudio-key-123456",
+    DIGEST_ENABLED: "false",
+    DIGEST_HOUR: "9",
+    DIGEST_MINUTE: "30",
+    DIGEST_DOMAINS: "电影编导，后端架构设计、平面设计",
+  });
+  assert.equal(disabledOverride.enabled, false);
+  assert.equal(disabledOverride.hour, 9);
+  assert.equal(disabledOverride.minute, 30);
+  assert.deepEqual(disabledOverride.domains, ["电影编导", "后端架构设计", "平面设计"]);
+
+  assert.throws(() => readRoomDigestConfig({ DIGEST_BASE_URL: "https://api.example.com/v1" }));
+  assert.throws(() => readRoomDigestConfig({ DIGEST_API_KEY: "k", DIGEST_BASE_URL: "http://remote.invalid/v1" }));
+  assert.throws(() => readRoomDigestConfig({ DIGEST_API_KEY: "k", DIGEST_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" }));
+  assert.throws(() => readRoomDigestConfig({ DIGEST_HOUR: "25" }));
+  assert.throws(() => readRoomDigestConfig({ DIGEST_DOMAINS: "美术设计" }));
+});
+
+test("sanitizeDigestSvg strips unsafe SVG constructs and normalizes clean SVGs", () => {
+  const clean = sanitizeDigestSvg(
+    "```svg\n<svg viewBox=\"0 0 680 260\"><text font-family=\"Arial\" x=\"20\" y=\"30\">中文标签</text></svg>\n```",
+    "测试词",
+  );
+  assert.equal(clean.usedFallback, false);
+  assert.ok(clean.svg.includes('xmlns="http://www.w3.org/2000/svg"'));
+  assert.ok(clean.svg.includes('width="680" height="260"'));
+  assert.ok(clean.svg.includes('font-family="Noto Sans SC, sans-serif"'));
+
+  for (const unsafe of [
+    '<svg viewBox="0 0 680 260"><script>alert(1)</script></svg>',
+    '<svg viewBox="0 0 680 260"><foreignObject><div>hi</div></foreignObject></svg>',
+    '<svg viewBox="0 0 680 260"><image href="https://evil.test/x.png"/></svg>',
+    '<svg viewBox="0 0 680 260" onload="fetch()"><rect/></svg>',
+    "not an svg at all",
+  ]) {
+    const res = sanitizeDigestSvg(unsafe, "降级标题");
+    assert.equal(res.usedFallback, true);
+    assert.ok(res.svg.includes("降级标题"));
+    assert.ok(res.svg.includes("<svg"));
+  }
+});
+
+test("parseDailyDigestPayload rejects duplicate covered terms and privacy violations", () => {
+  const ctx: DigestGenerationContext = {
+    date: "2026-12-07",
+    targetDomains: ["美术设计", "后端架构设计"],
+    coveredTerms: ["核心术语甲"],
+  };
+  assert.throws(
+    () => parseDailyDigestPayload(sampleModelJson("美术设计", "后端架构设计"), ctx),
+    /duplicate covered term/,
+  );
+
+  const cleanCtx: DigestGenerationContext = {
+    date: "2026-12-07",
+    targetDomains: ["美术设计", "后端架构设计"],
+    coveredTerms: [],
+  };
+  const parsed = parseDailyDigestPayload(sampleModelJson("美术设计", "后端架构设计"), cleanCtx);
+  assert.equal(parsed.terms[0].keyMetrics.length, 3);
+  assert.equal(parsed.terms[0].keyMetrics[0]!.value, "指标 1");
+  const promptBuilt = buildDigestPrompts(cleanCtx);
+  assert.ok(promptBuilt.systemPrompt.includes("禁止选择宽泛"));
+  assert.throws(
+    () => parseDailyDigestPayload(
+      sampleModelJson("美术设计", "后端架构设计"),
+      cleanCtx,
+      text => !text.includes("核心术语甲"),
+    ),
+    /privacy\/safety/,
+  );
+});
+
+test("createDailyDigestGenerator retries 429/503 once, falls back to PA_MODEL, and hides secrets", async () => {
+  const secretKey = "AIzaTestSecretKeyShouldNeverLeak999";
+  const fallbackKey = "sk-FallbackSecretKeyShouldNeverLeak888";
+  const calls: Array<{ url: string; model: string; reasoningEffort?: unknown }> = [];
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as { model: string; reasoning_effort?: unknown };
+    calls.push({ url, model: body.model, reasoningEffort: body.reasoning_effort });
+    if (calls.length === 1) {
+      return new Response("rate limit", { status: 429 });
+    }
+    if (calls.length === 2) {
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: sampleModelJson("美术设计", "电影编导", "重试成功") } }],
+      }), { status: 200 });
+    }
+    return new Response("upstream error", { status: 500 });
+  }) as typeof fetch;
+
+  const config = readRoomDigestConfig({
+    DIGEST_API_KEY: secretKey,
+    DIGEST_THINKING: "high",
+  });
+  const generator = createDailyDigestGenerator({
+    config,
+    fallbackModel: { baseUrl: "https://fallback.invalid/v1", modelId: "primary-model", apiKey: fallbackKey },
+    fetchImpl: mockFetch,
+    retryDelayMs: 5,
+  });
+
+  const ctx: DigestGenerationContext = {
+    date: "2026-12-07",
+    targetDomains: ["美术设计", "电影编导"],
+    coveredTerms: [],
+  };
+  const retried = await generator(ctx, new AbortController().signal);
+  assert.equal(retried.providerUsed, "dedicated");
+  assert.equal(retried.modelId, DEFAULT_DIGEST_MODEL_ID);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]!.reasoningEffort, "high");
+
+  // Now dedicated consistently fails -> automatic fallback to primary model
+  calls.length = 0;
+  const fallbackFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as { model: string };
+    calls.push({ url, model: body.model });
+    if (url.startsWith(DEFAULT_AI_STUDIO_BASE_URL)) {
+      return new Response("unavailable", { status: 503 });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: sampleModelJson("美术设计", "电影编导", "主模型兜底") } }],
+    }), { status: 200 });
+  }) as typeof fetch;
+
+  const generator2 = createDailyDigestGenerator({
+    config,
+    fallbackModel: { baseUrl: "https://fallback.example.org/v1", modelId: "primary-model", apiKey: fallbackKey },
+    fetchImpl: fallbackFetch,
+    retryDelayMs: 1,
+  });
+  const fellBack = await generator2(ctx, new AbortController().signal);
+  assert.equal(fellBack.providerUsed, "fallback");
+  assert.equal(fellBack.modelId, "primary-model");
+  assert.equal(calls.length, 3); // 2 dedicated attempts + 1 fallback
+
+  // Both failing must throw without leaking keys
+  const failFetch = (async () => new Response("bad", { status: 502 })) as typeof fetch;
+  const failingGen = createDailyDigestGenerator({
+    config,
+    fallbackModel: { baseUrl: "https://fallback.example.org/v1", modelId: "primary-model", apiKey: fallbackKey },
+    fetchImpl: failFetch,
+    retryDelayMs: 1,
+  });
+  await assert.rejects(
+    () => failingGen(ctx, new AbortController().signal),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.ok(!err.message.includes(secretKey));
+      assert.ok(!err.message.includes(fallbackKey));
+      return true;
+    },
+  );
+});
+
+test("DigestStore persists entries atomically and rotates least-recently-used domains", t => {
+  const dir = mkdtempSync(join(tmpdir(), "digest-store-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const store = new DigestStore(dir);
+  const pair1 = store.pickNextDomains(DEFAULT_DIGEST_DOMAINS);
+  assert.notEqual(pair1[0], pair1[1]);
+  assert.deepEqual(pair1, ["美术设计", "电影编导"]);
+
+  store.saveGenerated(
+    {
+      payload: samplePayload("2026-12-07", pair1[0], pair1[1]),
+      providerUsed: "dedicated",
+      modelId: "gemini-4-hydrogen",
+      generatedAt: 1000,
+    },
+    [Buffer.from("png-1"), Buffer.from("png-2")],
+  );
+  const pair2 = store.pickNextDomains(DEFAULT_DIGEST_DOMAINS);
+  assert.ok(!pair1.includes(pair2[0]) && !pair1.includes(pair2[1]));
+
+  const loaded = new DigestStore(dir);
+  const entry = loaded.getByDate("2026-12-07");
+  assert.equal(entry?.status, "pending_send");
+  const cards = loaded.readCards(entry!);
+  assert.equal(cards?.[0].toString(), "png-1");
+  assert.equal(cards?.[1].toString(), "png-2");
+
+  loaded.markSent("2026-12-07", 2000);
+  assert.equal(new DigestStore(dir).getByDate("2026-12-07")?.status, "sent");
+  assert.equal(new DigestStore(dir).stats().totalSent, 1);
+  assert.ok(new DigestStore(dir).coveredTerms().includes("核心术语甲"));
+});
+
+test("renderDailyDigestCards renders two 1560px wide PNG buffers with CJK typography and SVG diagrams", async () => {
+  const payload = samplePayload();
+  const cards = await renderDailyDigestCards(payload);
+  assert.equal(cards.length, 2);
+  for (const buf of cards) {
+    assert.ok(buf.length > 10_000, `expected non-trivial PNG size, got ${buf.length}`);
+    const dim = pngDimensions(buf);
+    assert.equal(dim.width, 1560);
+    assert.ok(dim.height > 800);
+  }
+  const formatted = formatDigestMessages(payload);
+  assert.ok(formatted.openingText.includes("核心术语甲"));
+  assert.ok(formatted.introNodeText.includes("一句话"));
+  assert.ok(formatted.promptsNodeText.includes("Prompt"));
+});
+
+test("RoomDigestScheduler enforces 08:00 Asia/Shanghai, offline pending queue, reconnect replay, and room memory", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "digest-sched-"));
+  const memoryStore = new RoomMemoryStore(dir, { defaultTtlMs: 30 * 24 * 60 * 60 * 1000 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const store = new DigestStore(dir);
+  const config = readRoomDigestConfig({ DIGEST_ENABLED: "true", DIGEST_HOUR: "8", DIGEST_MINUTE: "0" });
+
+  // 2026-12-07 07:59:00+08:00 -> before schedule
+  let fakeNow = Date.parse("2026-12-07T07:59:00+08:00");
+  assert.equal(zonedDateParts(fakeNow, "Asia/Shanghai").hour, 7);
+
+  let peerOnline = false;
+  let generateCalls = 0;
+  const deliveries: Array<{ payload: DailyDigestPayload; cards: readonly [Buffer, Buffer] }> = [];
+
+  const scheduler = new RoomDigestScheduler({
+    config,
+    fallbackModelId: "primary-model",
+    store,
+    memoryStore,
+    now: () => fakeNow,
+    canDeliver: () => peerOnline,
+    generate: async ctx => {
+      generateCalls += 1;
+      return {
+        payload: samplePayload(ctx.date, ctx.targetDomains[0], ctx.targetDomains[1]),
+        providerUsed: "fallback",
+        modelId: "primary-model",
+      };
+    },
+    renderCards: async () => [Buffer.from("card-a"), Buffer.from("card-b")],
+    deliver: async (payload, cards) => {
+      deliveries.push({ payload, cards });
+    },
+  });
+
+  await scheduler.tick();
+  assert.equal(generateCalls, 0);
+  assert.equal(deliveries.length, 0);
+
+  // Advance to 08:00 while NapCat is offline -> generates & saves pending_send, does not deliver
+  fakeNow = Date.parse("2026-12-07T08:00:00+08:00");
+  await scheduler.tick();
+  assert.equal(generateCalls, 1);
+  assert.equal(deliveries.length, 0);
+  assert.equal(store.getByDate("2026-12-07")?.status, "pending_send");
+
+  // Reconnect triggers immediate replay without regenerating
+  peerOnline = true;
+  await scheduler.tick();
+  assert.equal(generateCalls, 1);
+  assert.equal(deliveries.length, 1);
+  assert.equal(store.getByDate("2026-12-07")?.status, "sent");
+
+  // Memory integration verified (RoomMemoryStore applies NFKC normalization)
+  const roomMemories = memoryStore.list({ scope: "room", now: fakeNow });
+  assert.equal(roomMemories.length, 1);
+  assert.ok(roomMemories[0]!.content.includes("今日词卡(2026-12-07"));
+
+  // Repeated ticks or /now without force do not double-send
+  await scheduler.tick();
+  assert.equal(deliveries.length, 1);
+  const dupResult = await scheduler.triggerNow();
+  assert.equal(dupResult.kind, "already_sent");
+
+  // Force trigger regenerates and sends fresh issue
+  const forceResult = await scheduler.triggerNow({ force: true });
+  assert.equal(forceResult.kind, "sent");
+  assert.equal(generateCalls, 2);
+  assert.equal(deliveries.length, 2);
+});
+
+test("startRoomQq wires /room digest status & /room digest now with outside summary and 4-node forward bundle", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "digest-e2e-"));
+  const personaA = join(dir, "a.md");
+  const personaB = join(dir, "b.md");
+  writeFileSync(personaA, "你是人物甲，表达简洁。");
+  writeFileSync(personaB, "你是人物乙，表达简洁。");
+
+  const sockets: WebSocket[] = [];
+  let bridge: Awaited<ReturnType<typeof startRoomQq>> | undefined;
+  t.after(async () => {
+    for (const s of sockets) s.terminate();
+    await bridge?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const room = checkRoomConfig({
+    roomId: "digest-test-room",
+    groupId: "900001",
+    ownerId: "100001",
+    ingressAccountKey: "account-a",
+    deliveryMode: "text",
+    characters: [
+      { id: "character-a", accountKey: "account-a", selfId: "200001", name: "甲", voiceKey: "v-a" },
+      { id: "character-b", accountKey: "account-b", selfId: "200002", name: "乙", voiceKey: "v-b" },
+    ],
+    limits: {
+      contextTokens: 8192,
+      outputTokens: 512,
+      replyDeadlineMs: 10000,
+      requestTimeoutMs: 5000,
+    },
+    participation: {
+      enabled: false,
+    },
+  });
+
+  const digestConfig = readRoomDigestConfig({
+    DIGEST_ENABLED: "true",
+    DIGEST_HOUR: "23",
+    DIGEST_MINUTE: "59",
+    DIGEST_TIMEZONE: "Asia/Shanghai",
+  });
+
+  bridge = await startRoomQq(
+    {
+      room,
+      dataDir: join(dir, "data"),
+      port: 0,
+      apiTimeoutMs: 500,
+      execution: "worker",
+      workerQueue: { capacity: 16, memberLimit: null, memberWindowMs: 60_000, ttlMs: 300_000 },
+      closePolicy: { observationCapacity: 32, perAccountCapacity: 16, drainMs: 200, releaseMs: 200, writeWaitMs: 50 },
+      accounts: [
+        { accountKey: "account-a", token: "token-aaaaaaaaaaaaaaaa", personaFile: personaA },
+        { accountKey: "account-b", token: "token-bbbbbbbbbbbbbbbb", personaFile: personaB },
+      ],
+    },
+    {
+      persona: c => (c.id === "character-a" ? "你是人物甲。" : "你是人物乙。"),
+      permitsText: () => true,
+      permitsPrompt: () => true,
+      now: () => Date.parse("2026-12-07T14:00:00+08:00"),
+      lifecycleModel: {
+        generate: async () => ({ kind: "skip" }),
+      },
+      digestConfig,
+      digestFallbackModelId: "test-model",
+      digestGenerator: async ctx => ({
+        payload: samplePayload(ctx.date, ctx.targetDomains[0], ctx.targetDomains[1]),
+        providerUsed: "fallback",
+        modelId: "test-model",
+      }),
+      digestRenderer: async () => [Buffer.from("FAKEPNG1"), Buffer.from("FAKEPNG2")],
+    },
+  );
+
+  const actions: Array<{ action: string; params: Record<string, unknown> }> = [];
+  const connect = (accountKey: string, selfId: string, token: string) =>
+    new Promise<WebSocket>((resolveWs, rejectWs) => {
+      const ws = new WebSocket(`${bridge!.url}/room/${accountKey}`, {
+        headers: { Authorization: `Bearer ${token}`, "x-self-id": selfId, "x-client-role": "Universal" },
+      });
+      sockets.push(ws);
+      ws.on("message", raw => {
+        const msg = JSON.parse(String(raw)) as { action?: string; params?: Record<string, unknown>; echo?: string };
+        if (msg.action && msg.echo) {
+          actions.push({ action: msg.action, params: msg.params ?? {} });
+          ws.send(JSON.stringify({ status: "ok", retcode: 0, data: 88001, echo: msg.echo }));
+        }
+      });
+      ws.once("open", () => resolveWs(ws));
+      ws.once("error", rejectWs);
+    });
+
+  const wsA = await connect("account-a", "200001", "token-aaaaaaaaaaaaaaaa");
+  await connect("account-b", "200002", "token-bbbbbbbbbbbbbbbb");
+
+  const waitFor = async (predicate: () => boolean, timeoutMs = 4000) => {
+    const start = Date.now();
+    while (!predicate()) {
+      if (Date.now() - start > timeoutMs) throw new Error("timed out waiting for expected action");
+      await new Promise(r => setTimeout(r, 30));
+    }
+  };
+
+  // Non-owner /room digest status is ignored
+  wsA.send(JSON.stringify({
+    post_type: "message",
+    message_type: "group",
+    self_id: 200001,
+    group_id: 900001,
+    user_id: 999999,
+    message_id: 1001,
+    raw_message: "/room digest status",
+    message: [{ type: "text", data: { text: "/room digest status" } }],
+  }));
+  await new Promise(r => setTimeout(r, 100));
+  assert.equal(actions.filter(a => a.action === "send_group_msg").length, 0);
+
+  // Owner /room digest status
+  wsA.send(JSON.stringify({
+    post_type: "message",
+    message_type: "group",
+    self_id: 200001,
+    group_id: 900001,
+    user_id: 100001,
+    message_id: 1002,
+    raw_message: "/room digest status",
+    message: [{ type: "text", data: { text: "/room digest status" } }],
+  }));
+  await waitFor(() => actions.some(a => a.action === "send_group_msg"));
+  const statusMsg = String((actions.find(a => a.action === "send_group_msg")!.params.message as Array<{ data: { text: string } }>)[0]!.data.text);
+  assert.ok(statusMsg.includes("每日词卡：已开启"));
+  assert.ok(statusMsg.includes("23:59"));
+
+  // Owner /room digest now -> opening summary outside + 4-node forward bundle
+  wsA.send(JSON.stringify({
+    post_type: "message",
+    message_type: "group",
+    self_id: 200001,
+    group_id: 900001,
+    user_id: 100001,
+    message_id: 1003,
+    raw_message: "/room digest now",
+    message: [{ type: "text", data: { text: "/room digest now" } }],
+  }));
+  await waitFor(() => actions.some(a => a.action === "send_group_forward_msg"));
+
+  const forwardIdx = actions.findIndex(a => a.action === "send_group_forward_msg");
+  const openingIdx = actions.findIndex(a =>
+    a.action === "send_group_msg"
+    && String((a.params.message as Array<{ data: { text: string } }>)[0]?.data?.text ?? "").includes("今日技术词卡（2026-12-07）"),
+  );
+  assert.ok(openingIdx >= 0 && openingIdx < forwardIdx, "opening summary must be sent before forward bundle");
+
+  const forwardMessages = actions[forwardIdx]!.params.messages as Array<{
+    type: string;
+    data: { uin: string; name: string; content: Array<{ type: string; data: Record<string, string> }> };
+  }>;
+  assert.equal(forwardMessages.length, 4);
+  assert.equal(forwardMessages[0]!.data.content[0]!.type, "text");
+  assert.equal(forwardMessages[1]!.data.content[0]!.type, "image");
+  assert.equal(forwardMessages[1]!.data.content[0]!.data.file, `base64://${Buffer.from("FAKEPNG1").toString("base64")}`);
+  assert.equal(forwardMessages[2]!.data.content[0]!.type, "image");
+  assert.equal(forwardMessages[2]!.data.content[0]!.data.file, `base64://${Buffer.from("FAKEPNG2").toString("base64")}`);
+  assert.equal(forwardMessages[3]!.data.content[0]!.type, "text");
+});
