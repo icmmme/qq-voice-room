@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
@@ -20,10 +20,11 @@ import {
   type MemoryDistillResult,
 } from "./memory-distiller.js";
 import type { RoomDigestConfig } from "./digest-config.js";
-import type {
-  DailyDigestPayload,
-  DigestGenerateResult,
-  DigestGenerationContext,
+import {
+  parseDailyDigestPayload,
+  type DailyDigestPayload,
+  type DigestGenerateResult,
+  type DigestGenerationContext,
 } from "./digest-generator.js";
 import { formatDigestMessages, renderDailyDigestCardsInSubprocess } from "./digest-render.js";
 import { DigestStore } from "./digest-store.js";
@@ -272,7 +273,7 @@ export async function startRoomQq(settings: RoomQqSettings,
     }
     return undefined;
   };
-  if (workerSelected && deps.digestConfig?.enabled && deps.digestGenerator) {
+  if (workerSelected && deps.digestConfig?.enabled) {
     const digestConfig = deps.digestConfig;
     const digestStore = new DigestStore(settings.dataDir);
     const renderCards = deps.digestRenderer ?? (payload => renderDailyDigestCardsInSubprocess(payload, {
@@ -345,8 +346,122 @@ export async function startRoomQq(settings: RoomQqSettings,
     lastWorkerStatus = snapshot;
     try { onNotice({ type: "runtime-status", code: "room-worker-status", status }); } catch { /* Observer only. */ }
   }
-  const server = createServer({ maxHeaderSize: 8192 }, (_req, res) => { res.writeHead(404, { Connection: "close" }); res.end(); });
-  server.headersTimeout = 5000; server.requestTimeout = 5000;
+  const MAX_PUBLISH_BODY_BYTES = 4 * 1024 * 1024;
+  const PNG_MAGIC_HEX = "89504e470d0a1a0a";
+  const sendJson = (res: ServerResponse, statusCode: number, body: unknown) => {
+    const encoded = Buffer.from(JSON.stringify(body), "utf8");
+    res.writeHead(statusCode, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(encoded.length),
+      Connection: "close",
+    });
+    res.end(encoded);
+  };
+  const readJsonBody = (req: IncomingMessage, maxBytes: number): Promise<unknown> => new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    req.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        reject(new Error("payload-too-large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch {
+        reject(new Error("invalid-json"));
+      }
+    });
+    req.on("error", err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+
+  const server = createServer({ maxHeaderSize: 8192 }, (req, res) => {
+    if (req.method === "POST" && req.url === "/internal/digest/publish") {
+      const auth = req.headers.authorization;
+      const primaryToken = settings.accounts[0]?.token ?? "";
+      if (typeof auth !== "string" || !primaryToken || !equal(auth, `Bearer ${primaryToken}`)) {
+        sendJson(res, 401, { ok: false, error: "unauthorized" });
+        return;
+      }
+      if (!digestScheduler) {
+        sendJson(res, 503, { ok: false, error: "digest-disabled" });
+        return;
+      }
+      void (async () => {
+        try {
+          const rawBody = await readJsonBody(req, MAX_PUBLISH_BODY_BYTES);
+          if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+            sendJson(res, 400, { ok: false, error: "invalid-body" });
+            return;
+          }
+          const body = rawBody as Record<string, unknown>;
+          const rawPayload = body.payload;
+          if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+            sendJson(res, 400, { ok: false, error: "invalid-payload" });
+            return;
+          }
+          const payloadObj = rawPayload as Record<string, unknown>;
+          const date = typeof payloadObj.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(payloadObj.date)
+            ? payloadObj.date : "";
+          const terms = Array.isArray(payloadObj.terms) ? payloadObj.terms : [];
+          const d0 = typeof (terms[0] as { domain?: unknown } | undefined)?.domain === "string"
+            ? String((terms[0] as { domain: string }).domain) : "";
+          const d1 = typeof (terms[1] as { domain?: unknown } | undefined)?.domain === "string"
+            ? String((terms[1] as { domain: string }).domain) : "";
+          if (!date || !d0 || !d1) {
+            sendJson(res, 400, { ok: false, error: "missing-date-or-domains" });
+            return;
+          }
+          const validated = parseDailyDigestPayload(
+            JSON.stringify(rawPayload),
+            { date, targetDomains: [d0, d1], coveredTerms: [] },
+            deps.permitsText,
+          );
+          if (!Array.isArray(body.cardsBase64) || body.cardsBase64.length !== 2
+            || typeof body.cardsBase64[0] !== "string" || typeof body.cardsBase64[1] !== "string") {
+            sendJson(res, 400, { ok: false, error: "invalid-cards" });
+            return;
+          }
+          const png1 = Buffer.from(body.cardsBase64[0], "base64");
+          const png2 = Buffer.from(body.cardsBase64[1], "base64");
+          if (png1.length < 8 || png2.length < 8
+            || png1.subarray(0, 8).toString("hex") !== PNG_MAGIC_HEX
+            || png2.subarray(0, 8).toString("hex") !== PNG_MAGIC_HEX) {
+            sendJson(res, 400, { ok: false, error: "invalid-png" });
+            return;
+          }
+          const modelId = typeof body.modelId === "string" && body.modelId.trim()
+            ? body.modelId.trim().slice(0, 64)
+            : "agy-automation";
+          const result = await digestScheduler.publishExternal(validated, [png1, png2], {
+            force: Boolean(body.force),
+            modelId,
+          });
+          sendJson(res, 200, { ok: true, result });
+        } catch (error) {
+          const code = error instanceof Error ? error.message : "publish-failed";
+          const statusCode = code === "payload-too-large" ? 413 : 400;
+          sendJson(res, statusCode, { ok: false, error: code });
+        }
+      })();
+      return;
+    }
+    res.writeHead(404, { Connection: "close" });
+    res.end();
+  });
+  server.headersTimeout = 5000; server.requestTimeout = 30000;
   const connections = new Set<Socket>();
   server.on("connection", socket => { connections.add(socket); socket.once("close", () => connections.delete(socket)); });
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, perMessageDeflate: false });

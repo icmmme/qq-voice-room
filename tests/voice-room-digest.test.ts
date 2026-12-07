@@ -602,3 +602,201 @@ test("startRoomQq wires /room digest status & /room digest now with outside summ
   assert.equal(forwardMessages[2]!.data.content[0]!.data.file, `base64://${Buffer.from("FAKEPNG2").toString("base64")}`);
   assert.equal(forwardMessages[3]!.data.content[0]!.type, "text");
 });
+
+test("DIGEST_AUTO_GENERATE=false skips scheduled generation while publishExternal stores offline and replays", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "digest-ext-"));
+  const memoryStore = new RoomMemoryStore(dir, { defaultTtlMs: 30 * 24 * 60 * 60 * 1000 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const store = new DigestStore(dir);
+  const config = readRoomDigestConfig({
+    DIGEST_ENABLED: "true",
+    DIGEST_AUTO_GENERATE: "false",
+    DIGEST_HOUR: "8",
+    DIGEST_MINUTE: "0",
+  });
+  assert.equal(config.autoGenerate, false);
+
+  const fakeNow = Date.parse("2026-12-08T08:00:00+08:00");
+  let peerOnline = false;
+  const deliveries: Array<{ payload: DailyDigestPayload; cards: readonly [Buffer, Buffer] }> = [];
+  let generatorCalled = false;
+
+  const scheduler = new RoomDigestScheduler({
+    config,
+    fallbackModelId: "primary-model",
+    store,
+    memoryStore,
+    now: () => fakeNow,
+    canDeliver: () => peerOnline,
+    generate: async ctx => {
+      generatorCalled = true;
+      return {
+        payload: samplePayload(ctx.date, ctx.targetDomains[0], ctx.targetDomains[1]),
+        providerUsed: "fallback",
+        modelId: "primary-model",
+      };
+    },
+    renderCards: async () => [Buffer.from("c1"), Buffer.from("c2")],
+    deliver: async (payload, cards) => {
+      deliveries.push({ payload, cards });
+    },
+  });
+
+  // tick() does not auto-generate when autoGenerate is false
+  await scheduler.tick();
+  assert.equal(generatorCalled, false);
+  assert.equal(deliveries.length, 0);
+
+  // publishExternal while NapCat offline persists pending_send without delivering
+  const payload = samplePayload("2026-12-08", "美术设计", "电影编导");
+  const pending = await scheduler.publishExternal(payload, [Buffer.from("pngA"), Buffer.from("pngB")], {
+    modelId: "agy-hydrogen",
+  });
+  assert.equal(pending.kind, "generated_pending");
+  assert.equal(store.getByDate("2026-12-08")?.status, "pending_send");
+  assert.equal(store.getByDate("2026-12-08")?.modelId, "agy-hydrogen");
+
+  // Reconnect replays the stored external digest automatically via tick()
+  peerOnline = true;
+  await scheduler.tick();
+  assert.equal(deliveries.length, 1);
+  assert.equal(store.getByDate("2026-12-08")?.status, "sent");
+  assert.equal(memoryStore.list({ scope: "room", now: fakeNow }).length, 1);
+
+  // Duplicate external publish without force is skipped cleanly
+  const dup = await scheduler.publishExternal(payload, [Buffer.from("pngA"), Buffer.from("pngB")]);
+  assert.equal(dup.kind, "already_sent");
+});
+
+test("POST /internal/digest/publish enforces Bearer token, PNG validation, and delivers to QQ", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "digest-http-"));
+  const personaA = join(dir, "a.md");
+  const personaB = join(dir, "b.md");
+  writeFileSync(personaA, "你是人物甲。");
+  writeFileSync(personaB, "你是人物乙。");
+
+  const sockets: WebSocket[] = [];
+  let bridge: Awaited<ReturnType<typeof startRoomQq>> | undefined;
+  t.after(async () => {
+    for (const s of sockets) s.terminate();
+    await bridge?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const room = checkRoomConfig({
+    roomId: "digest-http-room",
+    groupId: "900002",
+    ownerId: "100002",
+    ingressAccountKey: "account-a",
+    deliveryMode: "text",
+    characters: [
+      { id: "character-a", accountKey: "account-a", selfId: "200011", name: "甲", voiceKey: "v-a" },
+      { id: "character-b", accountKey: "account-b", selfId: "200012", name: "乙", voiceKey: "v-b" },
+    ],
+  });
+
+  const digestConfig = readRoomDigestConfig({
+    DIGEST_ENABLED: "true",
+    DIGEST_AUTO_GENERATE: "false",
+    DIGEST_HOUR: "8",
+    DIGEST_MINUTE: "15",
+  });
+
+  bridge = await startRoomQq(
+    {
+      room,
+      dataDir: join(dir, "data"),
+      port: 0,
+      apiTimeoutMs: 500,
+      execution: "worker",
+      workerQueue: { capacity: 16, memberLimit: null, memberWindowMs: 60_000, ttlMs: 300_000 },
+      closePolicy: { observationCapacity: 32, perAccountCapacity: 16, drainMs: 200, releaseMs: 200, writeWaitMs: 50 },
+      accounts: [
+        { accountKey: "account-a", token: "token-aaaaaaaaaaaaaaaa", personaFile: personaA },
+        { accountKey: "account-b", token: "token-bbbbbbbbbbbbbbbb", personaFile: personaB },
+      ],
+    },
+    {
+      persona: () => "你是测试角色。",
+      permitsText: () => true,
+      permitsPrompt: () => true,
+      lifecycleModel: { generate: async () => ({ kind: "skip" }) },
+      digestConfig,
+      digestFallbackModelId: "primary",
+    },
+  );
+
+  const httpBase = bridge.url.replace(/^ws:/, "http:");
+  const payload = samplePayload("2026-12-08", "平面设计", "后端架构设计");
+  const validPng1 = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("card1body")]);
+  const validPng2 = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("card2body")]);
+
+  // 1. Missing/invalid Bearer token -> 401
+  const unauthRes = await fetch(`${httpBase}/internal/digest/publish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer wrong-token" },
+    body: JSON.stringify({ payload, cardsBase64: [validPng1.toString("base64"), validPng2.toString("base64")] }),
+  });
+  assert.equal(unauthRes.status, 401);
+
+  // 2. Non-PNG image bytes -> 400
+  const badPngRes = await fetch(`${httpBase}/internal/digest/publish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer token-aaaaaaaaaaaaaaaa" },
+    body: JSON.stringify({
+      payload,
+      cardsBase64: [Buffer.from("not-a-png").toString("base64"), validPng2.toString("base64")],
+    }),
+  });
+  assert.equal(badPngRes.status, 400);
+
+  // Connect both WS peers
+  const actions: Array<{ action: string; params: Record<string, unknown> }> = [];
+  const connect = (accountKey: string, selfId: string, token: string) =>
+    new Promise<WebSocket>((resolveWs, rejectWs) => {
+      const ws = new WebSocket(`${bridge!.url}/room/${accountKey}`, {
+        headers: { Authorization: `Bearer ${token}`, "x-self-id": selfId, "x-client-role": "Universal" },
+      });
+      sockets.push(ws);
+      ws.on("message", raw => {
+        const msg = JSON.parse(String(raw)) as { action?: string; params?: Record<string, unknown>; echo?: string };
+        if (msg.action && msg.echo) {
+          actions.push({ action: msg.action, params: msg.params ?? {} });
+          ws.send(JSON.stringify({ status: "ok", retcode: 0, data: 77001, echo: msg.echo }));
+        }
+      });
+      ws.once("open", () => resolveWs(ws));
+      ws.once("error", rejectWs);
+    });
+
+  await connect("account-a", "200011", "token-aaaaaaaaaaaaaaaa");
+  await connect("account-b", "200012", "token-bbbbbbbbbbbbbbbb");
+  await new Promise(r => setTimeout(r, 80));
+
+  // 3. Valid Bearer + valid PNGs -> 200 and sends opening summary + 4-node forward bundle
+  const okRes = await fetch(`${httpBase}/internal/digest/publish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer token-aaaaaaaaaaaaaaaa" },
+    body: JSON.stringify({
+      payload,
+      cardsBase64: [validPng1.toString("base64"), validPng2.toString("base64")],
+      modelId: "agy-hydrogen",
+    }),
+  });
+  assert.equal(okRes.status, 200);
+  const okJson = await okRes.json() as { ok: boolean; result: { kind: string; date: string } };
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.result.kind, "sent");
+  assert.equal(okJson.result.date, "2026-12-08");
+
+  const openIdx = actions.findIndex(a => a.action === "send_group_msg");
+  const fwdIdx = actions.findIndex(a => a.action === "send_group_forward_msg");
+  assert.ok(openIdx >= 0 && fwdIdx > openIdx);
+  const fwdMsgs = actions[fwdIdx]!.params.messages as Array<{
+    data: { content: Array<{ type: string; data: Record<string, string> }> };
+  }>;
+  assert.equal(fwdMsgs.length, 4);
+  assert.equal(fwdMsgs[1]!.data.content[0]!.data.file, `base64://${validPng1.toString("base64")}`);
+  assert.equal(fwdMsgs[2]!.data.content[0]!.data.file, `base64://${validPng2.toString("base64")}`);
+});

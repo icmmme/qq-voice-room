@@ -17,6 +17,8 @@
     "demo": "node dist/scripts/demo.js",
     "predigest:preview": "npm run build",
     "digest:preview": "node dist/scripts/digest-preview.js",
+    "predigest:agy": "npm run build",
+    "digest:agy": "node dist/scripts/digest-agy.js",
     "preroom:doctor": "npm run build",
     "room:doctor": "node --env-file=.env dist/scripts/room-qq.js check",
     "preroom:qq": "npm run build",

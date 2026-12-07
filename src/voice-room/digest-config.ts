@@ -19,6 +19,7 @@ export interface DedicatedDigestModelConfig {
 
 export interface RoomDigestConfig {
   readonly enabled: boolean;
+  readonly autoGenerate: boolean;
   readonly hour: number;
   readonly minute: number;
   readonly timeZone: string;
@@ -129,6 +130,7 @@ export function readRoomDigestConfig(env: NodeJS.ProcessEnv = process.env): Room
   }
 
   const enabled = explicitEnabled ?? Boolean(dedicated);
+  const autoGenerate = parseOptionalBoolean(env.DIGEST_AUTO_GENERATE, "DIGEST_AUTO_GENERATE") ?? true;
   const hour = parseIntRange(env.DIGEST_HOUR, 8, 0, 23, "DIGEST_HOUR");
   const minute = parseIntRange(env.DIGEST_MINUTE, 0, 0, 59, "DIGEST_MINUTE");
   const timeZone = validateTimeZone(env.DIGEST_TIMEZONE);
@@ -140,6 +142,7 @@ export function readRoomDigestConfig(env: NodeJS.ProcessEnv = process.env): Room
 
   return Object.freeze({
     enabled,
+    autoGenerate,
     hour,
     minute,
     timeZone,

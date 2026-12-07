@@ -76,6 +76,60 @@ function isValidPayload(raw: unknown): raw is DailyDigestPayload {
   ));
 }
 
+/** Extracts deduplicated Zh/En terms across persisted digest history entries. */
+export function extractCoveredTermsFromEntries(entries: readonly DigestHistoryEntry[]): readonly string[] {
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const entry of entries) {
+    for (const t of entry.payload.terms) {
+      if (t.termZh && !seen.has(t.termZh)) {
+        seen.add(t.termZh);
+        terms.push(t.termZh);
+      }
+      if (t.termEn && !seen.has(t.termEn)) {
+        seen.add(t.termEn);
+        terms.push(t.termEn);
+      }
+    }
+  }
+  return terms;
+}
+
+/** Picks 2 distinct domains via least-recently-used scoring across persisted history entries. */
+export function pickNextDomainsFromEntries(
+  entries: readonly DigestHistoryEntry[],
+  configuredDomains: readonly string[],
+): readonly [string, string] {
+  if (configuredDomains.length < 2) {
+    throw new Error("digest-domains-insufficient");
+  }
+  const lastUsedAge = new Map<string, number>();
+  for (let i = 0; i < configuredDomains.length; i += 1) {
+    lastUsedAge.set(configuredDomains[i]!, Number.POSITIVE_INFINITY);
+  }
+  for (let age = 0; age < entries.length; age += 1) {
+    const entry = entries[entries.length - 1 - age]!;
+    for (const t of entry.payload.terms) {
+      if (lastUsedAge.has(t.domain) && lastUsedAge.get(t.domain) === Number.POSITIVE_INFINITY) {
+        lastUsedAge.set(t.domain, age);
+      }
+    }
+  }
+
+  const offset = entries.length % configuredDomains.length;
+  const ranked = configuredDomains.map((domain, idx) => ({
+    domain,
+    age: lastUsedAge.get(domain) ?? Number.POSITIVE_INFINITY,
+    order: (idx - offset + configuredDomains.length) % configuredDomains.length,
+  }));
+  ranked.sort((a, b) => {
+    if (b.age !== a.age) return b.age - a.age;
+    return a.order - b.order;
+  });
+
+  return [ranked[0]!.domain, ranked[1]!.domain];
+}
+
 /** Persistent JSON + PNG sidecar store for daily digest deduplication, domain rotation, and offline replay. */
 export class DigestStore {
   readonly dataDir: string;
@@ -161,53 +215,12 @@ export class DigestStore {
   }
 
   coveredTerms(): readonly string[] {
-    const seen = new Set<string>();
-    const terms: string[] = [];
-    for (const entry of this.entries) {
-      for (const t of entry.payload.terms) {
-        if (t.termZh && !seen.has(t.termZh)) {
-          seen.add(t.termZh);
-          terms.push(t.termZh);
-        }
-        if (t.termEn && !seen.has(t.termEn)) {
-          seen.add(t.termEn);
-          terms.push(t.termEn);
-        }
-      }
-    }
-    return terms;
+    return extractCoveredTermsFromEntries(this.entries);
   }
 
   /** Picks 2 distinct domains via least-recently-used scoring across persisted history. */
   pickNextDomains(configuredDomains: readonly string[]): readonly [string, string] {
-    if (configuredDomains.length < 2) {
-      throw new Error("digest-domains-insufficient");
-    }
-    const lastUsedAge = new Map<string, number>();
-    for (let i = 0; i < configuredDomains.length; i += 1) {
-      lastUsedAge.set(configuredDomains[i]!, Number.POSITIVE_INFINITY);
-    }
-    for (let age = 0; age < this.entries.length; age += 1) {
-      const entry = this.entries[this.entries.length - 1 - age]!;
-      for (const t of entry.payload.terms) {
-        if (lastUsedAge.has(t.domain) && lastUsedAge.get(t.domain) === Number.POSITIVE_INFINITY) {
-          lastUsedAge.set(t.domain, age);
-        }
-      }
-    }
-
-    const offset = this.entries.length % configuredDomains.length;
-    const ranked = configuredDomains.map((domain, idx) => ({
-      domain,
-      age: lastUsedAge.get(domain) ?? Number.POSITIVE_INFINITY,
-      order: (idx - offset + configuredDomains.length) % configuredDomains.length,
-    }));
-    ranked.sort((a, b) => {
-      if (b.age !== a.age) return b.age - a.age;
-      return a.order - b.order;
-    });
-
-    return [ranked[0]!.domain, ranked[1]!.domain];
+    return pickNextDomainsFromEntries(this.entries, configuredDomains);
   }
 
   saveGenerated(

@@ -82,7 +82,7 @@ export interface RoomDigestSchedulerOptions {
   readonly config: RoomDigestConfig;
   readonly fallbackModelId: string;
   readonly store: DigestStore;
-  readonly generate: (ctx: DigestGenerationContext, signal: AbortSignal) => Promise<DigestGenerateResult>;
+  readonly generate?: (ctx: DigestGenerationContext, signal: AbortSignal) => Promise<DigestGenerateResult>;
   readonly renderCards: (payload: DailyDigestPayload) => Promise<readonly [Buffer, Buffer]>;
   readonly deliver: (payload: DailyDigestPayload, cards: readonly [Buffer, Buffer]) => Promise<void>;
   readonly canDeliver: () => boolean;
@@ -176,6 +176,9 @@ export class RoomDigestScheduler {
     readonly entry: DigestHistoryEntry;
     readonly cards: readonly [Buffer, Buffer];
   }> {
+    if (!this.generate) {
+      throw new Error("digest-auto-generate-disabled");
+    }
     const targetDomains = this.store.pickNextDomains(this.config.domains);
     const coveredTerms = this.store.coveredTerms();
     const generated = await this.generate({ date, targetDomains, coveredTerms }, signal);
@@ -246,6 +249,7 @@ export class RoomDigestScheduler {
     const existing = this.store.getByDate(parts.date);
     if (existing?.status === "sent") return;
     if (existing?.status === "pending_send" && !this.canDeliver()) return;
+    if (!existing && (!this.config.autoGenerate || !this.generate)) return;
 
     const minuteKey = `${parts.date}-${parts.hour}-${parts.minute}`;
     if (!existing && this.lastAutoFailedMinuteKey === minuteKey) return;
@@ -303,6 +307,10 @@ export class RoomDigestScheduler {
           return;
         }
         if (!entry) {
+          if (!this.generate) {
+            outcome = { kind: "failed", reason: "auto-generate-disabled" };
+            return;
+          }
           const created = await this.generateAndStore(parts.date, signal);
           entry = created.entry;
           cards = created.cards;
@@ -317,6 +325,61 @@ export class RoomDigestScheduler {
       } catch (error) {
         const reason = error instanceof Error ? error.message : "unknown";
         this.emitNotice({ code: "failed", date: parts.date, reason });
+        outcome = { kind: "failed", reason };
+      }
+    })();
+
+    this.activeRun = run;
+    try {
+      await run;
+    } finally {
+      if (this.activeRun === run) this.activeRun = undefined;
+    }
+    return outcome;
+  }
+
+  /** Accepts externally generated digest payload + rendered PNG cards and delivers/stores them identically. */
+  async publishExternal(
+    payload: DailyDigestPayload,
+    cards: readonly [Buffer, Buffer],
+    options: { readonly force?: boolean; readonly modelId?: string } = {},
+  ): Promise<DigestTriggerResult> {
+    if (this.activeRun) return { kind: "busy" };
+    const force = Boolean(options.force);
+    const existing = this.store.getByDate(payload.date);
+    if (!force && existing?.status === "sent") {
+      return { kind: "already_sent", date: payload.date };
+    }
+
+    const modelId = options.modelId?.trim() || "agy-automation";
+    let outcome: DigestTriggerResult = { kind: "failed", reason: "unknown" };
+    const run = (async () => {
+      try {
+        const entry = this.store.saveGenerated(
+          {
+            payload,
+            providerUsed: "dedicated",
+            modelId,
+            generatedAt: this.now(),
+          },
+          cards,
+        );
+        this.emitNotice({
+          code: "generated",
+          date: payload.date,
+          providerUsed: "dedicated",
+          modelId,
+        });
+        if (!this.canDeliver()) {
+          this.emitNotice({ code: "deferred-offline", date: payload.date });
+          outcome = { kind: "generated_pending", date: payload.date, entry };
+          return;
+        }
+        const sentEntry = await this.deliverStored(entry, cards);
+        outcome = { kind: "sent", date: payload.date, entry: sentEntry };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : "unknown";
+        this.emitNotice({ code: "failed", date: payload.date, reason });
         outcome = { kind: "failed", reason };
       }
     })();
