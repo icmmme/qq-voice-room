@@ -31,7 +31,7 @@ const FALLBACK_SKILLS: Readonly<Record<RoomSkillName, { description: string; bod
     description: "Answer tech questions, company/product analyses, and recent drama with multi-step deep research, concrete human-grounded facts, anti-slop prose rhythm, and natural QQ group peer voice.",
     body: [
       "先分场景再定长短：吃瓜/热点 1-3 段（180-450 字）直讲谁干了啥和槽点；硬核技术与公司/产品分析 3-6 段（500-1100 字）使用 0 Markdown 纯文字 + 长短段错落（含单句立论段），用 Analytical Lens 讲透定性+硬事实、底层机制、最硬工程/商业瓶颈与可执行结论。",
-      "禁止拿首轮摘要直接交卷：先用 web_search 检索（海外公司/开源项目/X/Reddit 讨论请设 preferGlobal: true 并搜英文关键词+社区词如 drama/controversy/reddit/hackernews），再对高价值一手源调用 web_fetch 读全文，提炼具体人物、产品、数据与竞品；查不到坦诚说没查到，绝不编造。",
+      "按深浅决定检索深度：普通事实/版本号/近况用 web_search（海外项目/英文话题设 preferGlobal: true 并可加搜 reddit/hackernews/controversy/benchmark）摘要够用即可直接回答，不必强求二次抓全文；遇到对比评测、架构原理或源码排错时，再挑 1 篇一手高价值原文调 web_fetch 读细节；查不到坦诚说没查到，绝不编造。",
       "贴合角色本色，禁用“我先说结论/不过我也留个保留意见/不是X而是Y/综上所述/总的来说/值得注意的是/作为AI/希望以上回答对你有帮助”等套话。",
     ].join("\n"),
   },

@@ -2,6 +2,12 @@ import { estimateTokens } from "../prompting/token-estimate.js";
 import type { WebEvidenceItem } from "./context.js";
 
 export const WEB_DEFAULT_TIMEOUT_MS = 15_000;
+export const WEB_SEARCH_PROVIDER_TIMEOUT_MS = 5_000;
+export const WEB_SEARCH_HEDGE_DELAY_MS = 1_500;
+export const WEB_SEARCH_CACHE_TTL_MS = 4 * 60 * 1000;
+export const WEB_SEARCH_CACHE_MAX_ENTRIES = 64;
+export const WEB_FETCH_CACHE_TTL_MS = 15 * 60 * 1000;
+export const WEB_FETCH_CACHE_MAX_ENTRIES = 48;
 export const WEB_MAX_URLS_PER_MESSAGE = 3;
 export const WEB_MAX_RESPONSE_BYTES = 512 * 1024;
 export const WEB_HARD_CHAR_CEILING = 40_000;
@@ -13,6 +19,13 @@ export interface RoomWebConfig {
   readonly jinaApiKey?: string;
   readonly githubToken?: string;
   readonly timeoutMs?: number;
+  readonly searchTimeoutMs?: number;
+  readonly hedgeDelayMs?: number;
+  readonly searchCacheTtlMs?: number;
+  readonly fetchCacheTtlMs?: number;
+  readonly searchCacheMaxEntries?: number;
+  readonly fetchCacheMaxEntries?: number;
+  readonly now?: () => number;
   readonly fetchImpl?: typeof fetch;
   readonly sanitizeText?: (text: string) => string | null;
 }
@@ -128,8 +141,8 @@ export function extractPublicUrls(text: string, maxUrls = WEB_MAX_URLS_PER_MESSA
 
 /**
  * Determine whether a direct user request calls for a structured deep reply
- * (more output budget, multi-paragraph logic, web search/fetch, thinking enabled)
- * versus a quick conversational chat bubble + TTS voice.
+ * (more output budget, multi-paragraph logic, 2-hop fetch, final-round thinking)
+ * versus a fast reply (where quick search snippets suffice without mandatory fetch/thinking).
  */
 export function isDeepRequest(text: string, hasUrls: boolean): boolean {
   if (hasUrls) return true;
@@ -137,16 +150,10 @@ export function isDeepRequest(text: string, hasUrls: boolean): boolean {
   if (!trimmed) return false;
   const chars = [...trimmed].length;
   if (chars >= 60) return true;
-  if (/(查一下|查查|查一查|搜一下|搜搜|搜一搜|联网|上网查|帮我查|帮我搜|最近的|近况|热搜|吃瓜|什么瓜|的瓜|什么事|出了什么|发生了什么|search|look up|check online)/i.test(trimmed)) {
+  if (/(总结|概括|解读|分析|评测|对比|比较|区别|原理|机制|架构|设计|详细|深入|展开|科普|优缺点|利弊|源码|论文|报告|攻略|教程|怎么评价|怎么看待|排查|踩坑|选型|怎么实现|怎么配置|怎么部署|怎么解决|报错|explain|analyze|compare|summarize|summary|architecture|benchmark|tradeoff|verification|deep dive)/i.test(trimmed)) {
     return true;
   }
-  if (/(总结|概括|解读|分析|评测|对比|比较|区别|原理|机制|架构|设计|详细|深入|展开|科普|优缺点|利弊|源码|论文|报告|攻略|教程|怎么评价|怎么看待|介绍一下|讲讲|聊聊这个|explain|analyze|compare|summarize|summary|architecture|benchmark|tradeoff|verification|deep dive)/i.test(trimmed)) {
-    return true;
-  }
-  if (chars >= 8 && /(最新发布|最新版本|最新进展|最新消息|最新动态|更新日志|发布说明|官方文档|官网地址|价格对比|收费标准|什么时候发布|出了什么新|什么版本|什么是|怎么实现|怎么配置|怎么部署|怎么解决|报错|排查|踩坑|选型|推荐个|推荐几个|release notes|changelog|pricing|benchmarks?|what is|how to|why does|how does)/i.test(trimmed)) {
-    return true;
-  }
-  if (chars >= 12 && /(为什么|为何|如何|怎样|怎么回事|发生了什么|有什么|推荐一下|怎么选|值得吗|靠谱吗|how does|why does|what is)/i.test(trimmed)) {
+  if (chars >= 12 && /(为什么|为何|如何实现|如何设计|值得吗|how does|why does)/i.test(trimmed)) {
     return true;
   }
   return false;
@@ -761,9 +768,94 @@ function buildSearchProviders(config: RoomWebConfig): readonly SearchProviderSpe
   ];
 }
 
+interface SearchProviderAttemptResult {
+  readonly okResponse: boolean;
+  readonly provider: WebSearchProvider;
+  readonly hits: readonly WebSearchHit[];
+  readonly abortedByParent: boolean;
+}
+
+class BoundedLruCache<V> {
+  private readonly entries = new Map<string, { readonly value: V; readonly expiresAt: number }>();
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly ttlMs: number,
+  ) {}
+
+  get(key: string, now: number): V | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (now >= entry.expiresAt) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: V, now: number): void {
+    if (this.maxEntries <= 0 || this.ttlMs <= 0) return;
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    } else if (this.entries.size >= this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) this.entries.delete(oldestKey);
+    }
+    this.entries.set(key, { value, expiresAt: now + this.ttlMs });
+  }
+}
+
+function querySearchProvider(
+  spec: SearchProviderSpec,
+  query: string,
+  fetchFn: typeof fetch,
+  sanitize: ((text: string) => string | null) | undefined,
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): { controller: AbortController; promise: Promise<SearchProviderAttemptResult> } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("web-search-timeout")), Math.max(20, timeoutMs));
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort(parentSignal.reason);
+    else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const cleanup = () => {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  };
+
+  const promise = (async (): Promise<SearchProviderAttemptResult> => {
+    try {
+      const req = spec.buildRequest(query, spec.apiKey!);
+      const res = await fetchFn(req.url, { ...req.init, signal: controller.signal });
+      if (!res.ok) {
+        return { okResponse: false, provider: spec.name, hits: Object.freeze([]), abortedByParent: false };
+      }
+      const body: unknown = JSON.parse(await readBoundedText(res));
+      const hits = normalizeSearchHits(spec.parseHits(body), sanitize);
+      return { okResponse: true, provider: spec.name, hits, abortedByParent: false };
+    } catch {
+      return {
+        okResponse: false,
+        provider: spec.name,
+        hits: Object.freeze([]),
+        abortedByParent: Boolean(parentSignal?.aborted),
+      };
+    } finally {
+      cleanup();
+    }
+  })();
+
+  return { controller, promise };
+}
+
 /**
  * Search public web across configured providers (default Bocha -> Exa -> Tavily,
- * or Exa -> Tavily -> Bocha when `options.preferGlobal` is true) with automatic failover.
+ * or Exa -> Tavily -> Bocha when `options.preferGlobal` is true) with 5s timeout,
+ * hedged racing at 1.5s, and sequential fallback.
  */
 export async function searchPublicWebDetailed(query: string, config: RoomWebConfig,
   parentSignal?: AbortSignal, options?: WebSearchOptions): Promise<WebSearchOutcome> {
@@ -784,7 +876,11 @@ export async function searchPublicWebDetailed(query: string, config: RoomWebConf
   }
 
   const fetchFn = config.fetchImpl ?? globalThis.fetch;
-  const timeoutMs = config.timeoutMs ?? WEB_DEFAULT_TIMEOUT_MS;
+  const searchTimeoutMs = Math.max(
+    20,
+    config.searchTimeoutMs ?? Math.min(config.timeoutMs ?? WEB_SEARCH_PROVIDER_TIMEOUT_MS, WEB_SEARCH_PROVIDER_TIMEOUT_MS),
+  );
+  const hedgeDelayMs = Math.max(0, config.hedgeDelayMs ?? WEB_SEARCH_HEDGE_DELAY_MS);
   const rawProviders = buildSearchProviders(config).filter(spec => Boolean(spec.apiKey));
   const globalOrder: Record<WebSearchProvider, number> = { exa: 0, tavily: 1, bocha: 2 };
   const providers = options?.preferGlobal
@@ -792,25 +888,92 @@ export async function searchPublicWebDetailed(query: string, config: RoomWebConf
     : rawProviders;
   let anyOkResponse = false;
 
-  for (const spec of providers) {
+  const throwIfParentAborted = () => {
     if (parentSignal?.aborted) {
       throw parentSignal.reason instanceof Error ? parentSignal.reason : new Error("web-search-aborted");
     }
-    const { signal, cleanup } = combineSignal(parentSignal, timeoutMs);
-    try {
-      const req = spec.buildRequest(safeQuery, spec.apiKey!);
-      const res = await fetchFn(req.url, { ...req.init, signal });
-      if (!res.ok) continue;
-      const body: unknown = JSON.parse(await readBoundedText(res));
-      anyOkResponse = true;
-      const hits = normalizeSearchHits(spec.parseHits(body), sanitize);
-      if (hits.length > 0) {
-        return Object.freeze({ status: "ok", provider: spec.name, hits });
+  };
+
+  let remainingStartIndex = 0;
+
+  if (providers.length >= 2) {
+    const first = querySearchProvider(providers[0]!, safeQuery, fetchFn, sanitize, parentSignal, searchTimeoutMs);
+    let racedSecond = false;
+    let firstEarlyResult: SearchProviderAttemptResult | undefined;
+
+    if (hedgeDelayMs === 0) {
+      racedSecond = true;
+    } else {
+      const waitOutcome = await new Promise<{ settled: SearchProviderAttemptResult } | { hedged: true } | { aborted: true }>(resolve => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (value: { settled: SearchProviderAttemptResult } | { hedged: true } | { aborted: true }) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          parentSignal?.removeEventListener("abort", onAbort);
+          resolve(value);
+        };
+        const onAbort = () => finish({ aborted: true });
+        timer = setTimeout(() => finish({ hedged: true }), hedgeDelayMs);
+        parentSignal?.addEventListener("abort", onAbort, { once: true });
+        void first.promise.then(res => finish({ settled: res }));
+      });
+      if ("aborted" in waitOutcome) {
+        first.controller.abort(parentSignal?.reason);
+        throwIfParentAborted();
+      } else if ("settled" in waitOutcome) {
+        firstEarlyResult = waitOutcome.settled;
+      } else {
+        racedSecond = true;
       }
-    } catch (error) {
-      if (parentSignal?.aborted) throw error;
-    } finally {
-      cleanup();
+    }
+
+    if (firstEarlyResult) {
+      if (firstEarlyResult.abortedByParent) throwIfParentAborted();
+      throwIfParentAborted();
+      anyOkResponse ||= firstEarlyResult.okResponse;
+      if (firstEarlyResult.hits.length > 0) {
+        return Object.freeze({ status: "ok", provider: firstEarlyResult.provider, hits: firstEarlyResult.hits });
+      }
+      remainingStartIndex = 1;
+    } else if (racedSecond) {
+      const second = querySearchProvider(providers[1]!, safeQuery, fetchFn, sanitize, parentSignal, searchTimeoutMs);
+      const winner = await Promise.race([
+        first.promise.then(res => ({ idx: 0 as const, res })),
+        second.promise.then(res => ({ idx: 1 as const, res })),
+      ]);
+      if (parentSignal?.aborted) {
+        first.controller.abort(parentSignal.reason);
+        second.controller.abort(parentSignal.reason);
+        throwIfParentAborted();
+      }
+      const loser = winner.idx === 0 ? second : first;
+      anyOkResponse ||= winner.res.okResponse;
+      if (winner.res.hits.length > 0) {
+        loser.controller.abort(new Error("web-search-hedged-loser"));
+        return Object.freeze({ status: "ok", provider: winner.res.provider, hits: winner.res.hits });
+      }
+      const fallbackSecond = await loser.promise;
+      if (fallbackSecond.abortedByParent) throwIfParentAborted();
+      throwIfParentAborted();
+      anyOkResponse ||= fallbackSecond.okResponse;
+      if (fallbackSecond.hits.length > 0) {
+        return Object.freeze({ status: "ok", provider: fallbackSecond.provider, hits: fallbackSecond.hits });
+      }
+      remainingStartIndex = 2;
+    }
+  }
+
+  for (const spec of providers.slice(remainingStartIndex)) {
+    throwIfParentAborted();
+    const attempt = querySearchProvider(spec, safeQuery, fetchFn, sanitize, parentSignal, searchTimeoutMs);
+    const res = await attempt.promise;
+    if (res.abortedByParent) throwIfParentAborted();
+    throwIfParentAborted();
+    anyOkResponse ||= res.okResponse;
+    if (res.hits.length > 0) {
+      return Object.freeze({ status: "ok", provider: res.provider, hits: res.hits });
     }
   }
 
@@ -827,11 +990,72 @@ export async function searchPublicWeb(query: string, config: RoomWebConfig,
 }
 
 export function createRoomWebToolkit(config: RoomWebConfig): RoomWebToolkit {
+  const nowFn = config.now ?? (() => Date.now());
+  const hasSearch = hasWebSearchProvider(config);
+  const searchCache = new BoundedLruCache<WebSearchOutcome>(
+    config.searchCacheMaxEntries ?? WEB_SEARCH_CACHE_MAX_ENTRIES,
+    config.searchCacheTtlMs ?? WEB_SEARCH_CACHE_TTL_MS,
+  );
+  const fetchCache = new BoundedLruCache<WebEvidenceItem>(
+    config.fetchCacheMaxEntries ?? WEB_FETCH_CACHE_MAX_ENTRIES,
+    config.fetchCacheTtlMs ?? WEB_FETCH_CACHE_TTL_MS,
+  );
+
+  const searchDetailed = async (
+    query: string,
+    signal?: AbortSignal,
+    options?: WebSearchOptions,
+  ): Promise<WebSearchOutcome> => {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("web-search-aborted");
+    }
+    if (!hasSearch) {
+      return Object.freeze({ status: "unavailable", hits: Object.freeze([]) });
+    }
+    const trimmed = typeof query === "string" ? query.trim() : "";
+    if (!trimmed || trimmed.length > 400) {
+      return Object.freeze({ status: "empty", hits: Object.freeze([]) });
+    }
+    const sanitize = config.sanitizeText;
+    const safeQuery = sanitize ? sanitize(trimmed) : trimmed;
+    if (!safeQuery || safeQuery !== trimmed) {
+      return Object.freeze({ status: "blocked", hits: Object.freeze([]) });
+    }
+
+    const cacheKey = `${options?.preferGlobal ? "g" : "d"}:${trimmed.replace(/\s+/g, " ").toLowerCase()}`;
+    const cached = searchCache.get(cacheKey, nowFn());
+    if (cached) return cached;
+
+    const outcome = await searchPublicWebDetailed(query, config, signal, options);
+    if (outcome.status === "ok" && outcome.hits.length > 0) {
+      searchCache.set(cacheKey, outcome, nowFn());
+    }
+    return outcome;
+  };
+
+  const fetchUrl = async (
+    rawUrl: string,
+    options: { maxChars?: number; maxTokens?: number },
+    signal?: AbortSignal,
+  ): Promise<WebEvidenceItem | null> => {
+    const parsed = parsePublicUrl(rawUrl);
+    if (!parsed) return null;
+    const cacheKey = `${parsed.toString()}|${options.maxChars ?? ""}|${options.maxTokens ?? ""}`;
+    const cached = fetchCache.get(cacheKey, nowFn());
+    if (cached) return cached;
+
+    const item = await fetchPublicUrl(rawUrl, { ...config, ...options }, signal);
+    if (item) {
+      fetchCache.set(cacheKey, item, nowFn());
+    }
+    return item;
+  };
+
   return Object.freeze({
-    hasSearch: hasWebSearchProvider(config),
-    search: (query: string, signal?: AbortSignal, options?: WebSearchOptions) => searchPublicWeb(query, config, signal, options),
-    searchDetailed: (query: string, signal?: AbortSignal, options?: WebSearchOptions) => searchPublicWebDetailed(query, config, signal, options),
-    fetchUrl: (url: string, options: { maxChars?: number; maxTokens?: number }, signal?: AbortSignal) =>
-      fetchPublicUrl(url, { ...config, ...options }, signal),
+    hasSearch,
+    search: (query: string, signal?: AbortSignal, options?: WebSearchOptions) =>
+      searchDetailed(query, signal, options).then(outcome => outcome.hits),
+    searchDetailed,
+    fetchUrl,
   });
 }

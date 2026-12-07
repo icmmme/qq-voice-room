@@ -5214,8 +5214,8 @@ test("web fetch module blocks SSRF, routes GitHub/Jina/HTML fallback, masks thir
   );
   assert.equal(isDeepRequest("早安", false), false);
   assert.equal(isDeepRequest("hi", false), false);
-  assert.equal(isDeepRequest("看看t3code 最近的瓜", false), true);
-  assert.equal(isDeepRequest("你自己查一下", false), true);
+  assert.equal(isDeepRequest("看看t3code 最近的瓜", false), false);
+  assert.equal(isDeepRequest("你自己查一下", false), false);
   assert.equal(isDeepRequest("帮我总结一下这篇文章 https://claude.dev/blog/verify/", true), true);
   assert.equal(isDeepRequest("请详细对比一下这两种架构设计的优缺点", false), true);
 
@@ -5675,14 +5675,18 @@ test("deep URL summary uses webEvidence, multi-paragraph output, QQ forward card
   }
 });
 
-test("isDeepRequest triggers on no-link search and factual intents while keeping casual chat fast", async () => {
+test("isDeepRequest limits mandatory deep/thinking mode to URL and analytical requests while keeping quick lookups fast", async () => {
   const { isDeepRequest } = await import("../src/voice-room/web.js");
-  assert.equal(isDeepRequest("查一下 Node 24 最新特性", false), true);
-  assert.equal(isDeepRequest("搜一下 DeepSeek V4 最新消息", false), true);
-  assert.equal(isDeepRequest("什么是 MCP 协议", false), true);
-  assert.equal(isDeepRequest("TypeScript 5.8 release notes", false), true);
+  assert.equal(isDeepRequest("帮我解读一下 https://example.com/post", true), true);
+  assert.equal(isDeepRequest("请详细对比一下这两种架构设计的优缺点", false), true);
+  assert.equal(isDeepRequest("分析一下 Redis 集群架构原理", false), true);
   assert.equal(isDeepRequest("pnpm 报错怎么解决", false), true);
+  assert.equal(isDeepRequest("评测对比一下这两个框架的优缺点", false), true);
 
+  assert.equal(isDeepRequest("查一下 Node 24 最新特性", false), false);
+  assert.equal(isDeepRequest("搜一下 DeepSeek V4 最新消息", false), false);
+  assert.equal(isDeepRequest("什么是 MCP 协议", false), false);
+  assert.equal(isDeepRequest("TypeScript 5.8 release notes", false), false);
   assert.equal(isDeepRequest("最近咋样", false), false);
   assert.equal(isDeepRequest("吃饭了吗", false), false);
   assert.equal(isDeepRequest("早安", false), false);

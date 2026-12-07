@@ -92,7 +92,7 @@ function cleanSystemPrompt(raw: string): {
 function buildWireGuidance(options: NaturalPromptOptions, isAmbient: boolean): string {
   const parts: string[] = [];
   if (options.hasSearchTools) {
-    parts.push("【联网工具】涉及最新动态、版本、价格或外部事实时，先调用 web_search 检索（海外项目/英文话题设 preferGlobal: true），必要时再用 web_fetch 读一手原文；日常闲聊或上下文可直接回答的问题不要无故搜索。搜不到或工具失败时坦诚说明，绝不编造。");
+    parts.push("【联网工具】涉及最新动态、版本、价格或外部事实时，先调用 web_search 检索（海外项目/英文话题设 preferGlobal: true）；普通事实/版本号若检索摘要已够用可直接作答，仅在需要深度分析、对比或一手源码/细节时再调 web_fetch 读全文；日常闲聊不要无故搜索，搜不到坦诚说明，绝不编造。");
   } else if (options.hasFetchTool) {
     parts.push("【联网工具】仅提供 web_fetch 读取明确公开链接；未抓到正文时坦诚说明，不要声称联网搜索过。");
   } else {

@@ -23,7 +23,7 @@ export const ROOM_LIFECYCLE_DEEP_MAX_TOKENS = 6144;
 export const ROOM_LIFECYCLE_PROTOCOL_RESERVE_TOKENS = 256;
 export const ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS = 12;
 export const ROOM_TOOL_RESERVE_MS = 20_000;
-const ROOM_MAX_TOOL_ROUNDS = 5;
+export const ROOM_MAX_TOOL_ROUNDS = 3;
 const ROOM_MAX_TOOL_CALLS_PER_ROUND = 3;
 const TOOL_ROUND_SAFETY_RESERVE = 512;
 
@@ -411,11 +411,19 @@ function diagnosticStage(prompt: RoomPrompt): RoomModelDiagnostic["stage"] {
   } catch { return "reply"; }
 }
 
-function resolveThinkingPayload(config: ModelConfig, deep: boolean, modelId = config.modelId): {
+function resolveThinkingPayload(config: ModelConfig, deep: boolean, modelId = config.modelId, forceDisable = false): {
   payload: Record<string, unknown>;
   disableRequested: boolean;
 } {
   const mode = config.thinkingMode ?? "auto";
+  const isDeepSeekModel = modelId === "deepseek-flash" || modelId === "deepseek-v4-pro"
+    || /^deepseek-(?:chat|v3|v4)/i.test(modelId);
+  if (forceDisable) {
+    return {
+      payload: isDeepSeekModel ? { thinking: { type: "disabled" } } : {},
+      disableRequested: isDeepSeekModel,
+    };
+  }
   const isDeepSeekToggle = modelId === "deepseek-flash" || modelId === "deepseek-v4-pro"
     || ((mode === "enabled" || mode === "disabled") && /^deepseek-(?:chat|v3|v4)/i.test(modelId));
   if (mode === "disabled") {
@@ -1057,6 +1065,10 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           if (usedTokens > inputBudget) throw new RoomModelError("context-budget");
           const canVisionFallback = round === 0 && visionEnabled && !visionFallbackAttempted;
           const canToolsFallback = round === 0 && allowToolsThisRound && !disableToolsFallback;
+          const roundThinking = allowToolsThisRound
+            ? resolveThinkingPayload(config, false, currentModel.id, true)
+            : currentThinking;
+          diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, roundThinking.disableRequested);
           try {
             result = await runtime.complete(currentModel, {
               systemPrompt: currentSystemPrompt,
@@ -1071,20 +1083,18 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
               onProviderStreamEvent: event => { try { diagnostic.event(event); } catch { diagnostic.incomplete(); } },
               onPayload: payload => {
                 if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("room-model-payload");
-                return { ...payload, ...currentThinking.payload };
+                return { ...payload, ...roundThinking.payload };
               },
             });
           } catch (error) {
             if (signal.aborted) throw new RoomModelError("cancelled");
             if (canVisionFallback) {
               switchToTextFallback();
-              diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, currentThinking.disableRequested);
               continue;
             }
             if (canToolsFallback) {
               disableToolsFallback = true;
               allowToolsThisRound = false;
-              diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, currentThinking.disableRequested);
               continue;
             }
             throw error;
@@ -1096,13 +1106,11 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           if (result.stopReason === "error") {
             if (canVisionFallback) {
               switchToTextFallback();
-              diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, currentThinking.disableRequested);
               continue;
             }
             if (canToolsFallback) {
               disableToolsFallback = true;
               allowToolsThisRound = false;
-              diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, currentThinking.disableRequested);
               continue;
             }
             throw new RoomModelError("request");
