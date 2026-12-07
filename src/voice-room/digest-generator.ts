@@ -134,6 +134,20 @@ export function sanitizeDigestSvg(
   };
 }
 
+const SVG_GEOMETRY_ATTR_RE = /\b(points|d)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+const SAFE_SVG_GEOMETRY_VALUE_RE = /^[0-9.,\s+\-MmLlHhVvCcSsQqTtAaZz]+$/;
+
+/** Strips pure SVG geometry coordinate attributes before PII regex scanning so polygon/path coordinates never masquerade as phone/card numbers. */
+function svgForPrivacyCheck(svg: string): string {
+  return svg.replace(SVG_GEOMETRY_ATTR_RE, (full, attr: string, dq?: string, sq?: string) => {
+    const value = dq ?? sq ?? "";
+    if (value && SAFE_SVG_GEOMETRY_VALUE_RE.test(value) && !/\d{5,}/.test(value)) {
+      return `${attr}=""`;
+    }
+    return full;
+  });
+}
+
 function normalizeText(value: unknown): string {
   return typeof value === "string" ? value.normalize("NFKC").replace(/\s+/g, " ").trim() : "";
 }
@@ -319,7 +333,7 @@ function parseTermItem(
     whyItExists,
     exampleCaption,
     promptTemplate,
-    sanitizedSvg.svg,
+    svgForPrivacyCheck(sanitizedSvg.svg),
     ...keyMetrics.flatMap(m => [m.value, m.label]),
     ...useCases,
     ...confusedWith.flatMap(item => [item.term, item.difference]),

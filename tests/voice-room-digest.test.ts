@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { WebSocket } from "ws";
+import { textVariants } from "../src/identity-safety.js";
+import { PrivacyGuard } from "../src/privacy.js";
 import { checkRoomConfig } from "../src/voice-room/config.js";
 import {
   DEFAULT_AI_STUDIO_BASE_URL,
@@ -199,6 +201,28 @@ test("parseDailyDigestPayload rejects duplicate covered terms and privacy violat
     ),
     /privacy\/safety/,
   );
+
+  const guard = new PrivacyGuard({});
+  const realPermitsText = (text: string) =>
+    textVariants(text).every(v => guard.sanitizeForModel(v) === v && guard.redactOutbound(v) === v);
+
+  const polygonPayload = JSON.parse(sampleModelJson("美术设计", "后端架构设计")) as Record<string, unknown>;
+  const polygonTerms = polygonPayload.terms as Array<Record<string, unknown>>;
+  polygonTerms[0]!.svgDiagram = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 260"><polygon points="155,107 155,157 197,132" fill="#FFFFFF"/><path d="M 10 20 L 120 80 L 160 120 L 200 140 L 240 160 L 280 180"/></svg>';
+  const passedPolygon = parseDailyDigestPayload(JSON.stringify(polygonPayload), cleanCtx, realPermitsText);
+  assert.ok(passedPolygon.terms[0].svgDiagram.includes('points="155,107 155,157 197,132"'));
+
+  for (const leakySvg of [
+    '<svg viewBox="0 0 680 260"><text x="20" y="30">13812345678</text></svg>',
+    '<svg viewBox="0 0 680 260"><polygon points="13812345678,10 20,30"/></svg>',
+  ]) {
+    const badSvgPayload = JSON.parse(sampleModelJson("美术设计", "后端架构设计")) as Record<string, unknown>;
+    (badSvgPayload.terms as Array<Record<string, unknown>>)[0]!.svgDiagram = leakySvg;
+    assert.throws(
+      () => parseDailyDigestPayload(JSON.stringify(badSvgPayload), cleanCtx, realPermitsText),
+      /privacy\/safety/,
+    );
+  }
 });
 
 test("createDailyDigestGenerator retries 429/503 up to 2 times, sets token budgets, falls back to PA_MODEL, and hides secrets", async () => {
