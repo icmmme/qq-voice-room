@@ -240,15 +240,21 @@ test("createDailyDigestGenerator retries 429/503 up to 2 times, sets token budge
   assert.equal(calls[0]!.maxTokens, 16384);
   assert.equal(calls[0]!.reasoningEffort, "high");
 
-  // Now dedicated consistently fails -> 3 dedicated attempts then automatic fallback to primary model
+  // Now dedicated consistently fails -> 2 dedicated attempts then automatic fallback to primary model
   calls.length = 0;
+  let fallbackThinking: unknown;
   const fallbackFetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    const body = JSON.parse(String(init?.body ?? "{}")) as { model: string; max_tokens?: number };
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      model: string;
+      max_tokens?: number;
+      thinking?: unknown;
+    };
     calls.push({ url, model: body.model, maxTokens: body.max_tokens });
     if (url.startsWith(DEFAULT_AI_STUDIO_BASE_URL)) {
       return new Response("unavailable", { status: 503 });
     }
+    fallbackThinking = body.thinking;
     return new Response(JSON.stringify({
       choices: [{ message: { content: sampleModelJson("美术设计", "电影编导", "主模型兜底") } }],
     }), { status: 200 });
@@ -256,15 +262,16 @@ test("createDailyDigestGenerator retries 429/503 up to 2 times, sets token budge
 
   const generator2 = createDailyDigestGenerator({
     config,
-    fallbackModel: { baseUrl: "https://fallback.example.org/v1", modelId: "primary-model", apiKey: fallbackKey },
+    fallbackModel: { baseUrl: "https://fallback.example.org/v1", modelId: "deepseek-flash", apiKey: fallbackKey },
     fetchImpl: fallbackFetch,
     retryDelayMs: 1,
   });
   const fellBack = await generator2(ctx, new AbortController().signal);
   assert.equal(fellBack.providerUsed, "fallback");
-  assert.equal(fellBack.modelId, "primary-model");
+  assert.equal(fellBack.modelId, "deepseek-flash");
   assert.equal(calls.length, 3); // 2 dedicated attempts + 1 fallback
   assert.equal(calls[2]!.maxTokens, 8192);
+  assert.deepEqual(fallbackThinking, { type: "disabled" });
 
   // Both failing must throw combined diagnostic without leaking keys
   const failFetch = (async (input: string | URL | Request) => {

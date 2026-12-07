@@ -498,6 +498,8 @@ export function createDailyDigestGenerator(options: {
       };
       if (endpoint.isAiStudio && options.config.thinkingEffort !== "off") {
         body.reasoning_effort = options.config.thinkingEffort;
+      } else if (!endpoint.isAiStudio && /^(?:deepseek-flash|deepseek-v4-pro|deepseek-(?:chat|v3|v4))/i.test(endpoint.modelId)) {
+        body.thinking = { type: "disabled" };
       }
 
       const res = await fetchFn(`${endpoint.baseUrl}/chat/completions`, {
