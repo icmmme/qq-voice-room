@@ -127,13 +127,39 @@ try {
   } catch {}
   $timestamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
   $releaseId = "${timestamp}-${shortSha}"
+  $ManifestPath = Join-Path $RepoRoot "release-manifest.json"
+
+  $recentCommits = @()
+  try {
+    $gitLogs = git log -n 8 --date=short --pretty=format:"%ad`t%h`t%s" 2>$null
+    if ($LASTEXITCODE -eq 0 -and $gitLogs) {
+      foreach ($line in ($gitLogs -split "`r?`n")) {
+        if (-not $line) { continue }
+        $cols = $line -split "`t", 3
+        if ($cols.Length -eq 3) {
+          $subject = ($cols[2] -replace '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '' -replace '[A-Za-z]:\\[^\s]+', '').Trim()
+          if ($subject) {
+            $recentCommits += [ordered]@{ date = $cols[0].Trim(); sha = $cols[1].Trim(); subject = $subject }
+          }
+        }
+      }
+    }
+  } catch {}
+  $manifestObj = [ordered]@{
+    releaseId = $releaseId
+    commitShort = $shortSha
+    deployedAt = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ssK")
+    recentCommits = $recentCommits
+  }
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($ManifestPath, ($manifestObj | ConvertTo-Json -Depth 4), $utf8NoBom)
 
   Write-Host "[2/5] Packing release ${releaseId}..."
   $StageTar = Join-Path $env:TEMP "voiceroom-release-${releaseId}.tar.gz"
   if (Test-Path $StageTar) { Remove-Item $StageTar -Force }
 
   try {
-    tar -czf $StageTar dist skills package.json package-lock.json
+    tar -czf $StageTar dist skills package.json package-lock.json release-manifest.json
     if ($LASTEXITCODE -ne 0) { throw "tar pack failed" }
 
     $remoteTar = "${RemoteBase}/voiceroom-release-${releaseId}.tar.gz"
@@ -146,6 +172,7 @@ try {
     Write-Host "[5/5] Release ${releaseId} is live and verified."
   } finally {
     if (Test-Path $StageTar) { Remove-Item $StageTar -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $ManifestPath) { Remove-Item $ManifestPath -Force -ErrorAction SilentlyContinue }
   }
 } finally {
   Pop-Location

@@ -11,3 +11,4 @@ data/
 *.db-*
 *.log
 *.tsbuildinfo
+release-manifest.json

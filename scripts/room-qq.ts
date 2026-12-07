@@ -15,6 +15,7 @@ import { activateRoomProxy, discoverRoomProxy, RoomProxyError } from "../src/voi
 import { calculateContextBudget, selectRoomContextWindow } from "../src/prompting/context-budget.js";
 import { readRoomDigestConfig } from "../src/voice-room/digest-config.js";
 import { createDailyDigestGenerator } from "../src/voice-room/digest-generator.js";
+import { createRoomProjectInfoToolkit } from "../src/voice-room/project-info.js";
 
 async function main() {
   const [action, ...args] = process.argv.slice(2);
@@ -51,6 +52,24 @@ async function main() {
     githubToken: model.githubToken,
     timeoutMs: model.webTimeoutMs,
     sanitizeText: policy.sanitizeWebText,
+  });
+  const projectInfo = createRoomProjectInfoToolkit({
+    models: {
+      chatModelId: model.modelId,
+      thinkingMode: model.thinkingMode ?? "auto",
+      visionMode: model.visionModelId ? "dedicated" : model.modelSupportsVision !== false ? "primary" : "disabled",
+      ...(model.visionModelId ? { visionModelId: model.visionModelId } : {}),
+      voiceEnabled: Boolean(fish),
+      ...(fish ? { voiceEngine: "Fish TTS (日语语音)" } : {}),
+      webSearchEnabled: web.hasSearch,
+      digestEnabled: digestConfig.enabled,
+      ...(digestConfig.enabled ? {
+        digestSchedule: `${String(digestConfig.hour).padStart(2, "0")}:${String(digestConfig.minute).padStart(2, "0")} ${digestConfig.timeZone}`,
+        digestPrimary: digestConfig.dedicated ? digestConfig.dedicated.modelId : "Antigravity (Hydrogen High)",
+        digestFallbackModelId: model.modelId,
+      } : {}),
+    },
+    permitsText: policy.permitsText,
   });
   const room = checkRoomConfig({ ...settings.room, limits: { ...settings.room.limits,
     contextTokens: contextWindow.effectiveWindow,
@@ -120,6 +139,7 @@ async function main() {
         permitsText: policy.permitsText,
       }),
       onDigestNotice: result => console.log(JSON.stringify({ type: "daily-digest", ...result })),
+      projectInfo,
       lifecycleModel: {
         visionCapable: hasVisionModel(model),
         generate: roomLifecycleGenerator({ ...model, contextWindow: room.limits.contextTokens },

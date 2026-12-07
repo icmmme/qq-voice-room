@@ -16,6 +16,7 @@ import { estimateTokens } from "../prompting/token-estimate.js";
 import { ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS, ROOM_LIFECYCLE_DEEP_MAX_TOKENS, ROOM_LIFECYCLE_MAX_TOKENS,
   ROOM_LIFECYCLE_PROTOCOL_RESERVE_TOKENS, RoomModelError, type RoomHistorySearchItem,
   type RoomHistorySearchToolkit, type RoomLifecycleAnswer, type RoomLifecycleGenerateOptions } from "./model.js";
+import type { RoomProjectInfoToolkit } from "./project-info.js";
 import { dynamicPageTokenBudget, extractPublicUrls, isDeepRequest, WEB_HARD_CHAR_CEILING,
   type RoomWebToolkit } from "./web.js";
 import { fetchRoomImages, type RoomImageFetcher } from "./image.js";
@@ -79,6 +80,7 @@ export interface RoomLifecycleWorker {
   memoryStore?: RoomMemoryStore;
   memoryDistiller?: RoomMemoryDistiller;
   ambientPlanner?: RoomAmbientPlanner;
+  projectInfo?: RoomProjectInfoToolkit;
   apiTimeoutMs: number;
   closePolicy?: Partial<RoomClosePolicy>;
   dispatch(request: RoomLifecycleDispatch): Promise<string>;
@@ -1032,12 +1034,16 @@ export class VoiceRoom {
       const memoryBlock = memoryEntries.length > 0
         ? formatMemoryBlock(memoryEntries, { permitsText: text => this.permits(text) })
         : "";
+      const rawProjectSummary = this.lifecycleWorker?.projectInfo?.compactSummary().trim() ?? "";
+      const projectSummarySection = rawProjectSummary && this.permits(rawProjectSummary)
+        ? `\n\n## 运行态概览\n${rawProjectSummary}`
+        : "";
       const memorySection = memoryBlock ? `\n\n## 长期记忆（跨天事实与偏好）\n${memoryBlock}` : "";
       if (deep) {
         return `你正在公开 QQ 群中扮演当前指定的一位虚构角色，始终以该角色自己的脾气、口吻和视角自然接话或拆解问题。
 当前角色：${character.name}
 
-${persona}${memorySection}
+${persona}${projectSummarySection}${memorySection}
 
 ## 回复指南（Skill）
 ${skillText}
@@ -1055,7 +1061,7 @@ ${skillText}
       return `你正在公开群聊中扮演当前指定的一位虚构角色，只生成该角色自己的台词。
 当前角色：${character.name}
 
-${persona}${memorySection}
+${persona}${projectSummarySection}${memorySection}
 
 ${skillText}
 
@@ -1378,6 +1384,7 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
       const historySearch = request.source === "direct" && target
         ? this.createLifecycleHistorySearch(character, target.id)
         : undefined;
+      const projectInfo = request.source === "direct" ? this.lifecycleWorker?.projectInfo : undefined;
       let answer: unknown;
       try {
         answer = await this.callLifecycle(signal, remaining, child => {
@@ -1386,7 +1393,8 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
             ...(request.source === "direct" && this.lifecycleWorker?.web && (deep || canAutoSearch)
               ? { web: this.lifecycleWorker.web } : {}),
             ...(historySearch ? { historySearch } : {}),
-            ...(deep || canAutoSearch || historySearch ? { deadlineMs: remaining } : {}),
+            ...(projectInfo ? { projectInfo } : {}),
+            ...(deep || canAutoSearch || historySearch || projectInfo ? { deadlineMs: remaining } : {}),
             ...(fetchedImages.length ? { images: fetchedImages } : {}),
           };
           return Object.keys(generateOptions).length > 0

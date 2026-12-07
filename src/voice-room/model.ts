@@ -7,6 +7,7 @@ import type { RoomAnswer, RoomPrompt } from "./types.js";
 import { RoomModelDiagnostics, type RoomModelDiagnostic } from "./model-diagnostics.js";
 import type { MemoryDistillGenerator } from "./memory-distiller.js";
 import { prepareNaturalRoomPrompt } from "./prompt-render.js";
+import type { RoomProjectInfoSection, RoomProjectInfoToolkit } from "./project-info.js";
 import { semanticChunks } from "./semantic-chunks.js";
 import {
   dynamicPageTokenBudget,
@@ -63,6 +64,7 @@ export interface RoomLifecycleGenerateOptions {
   readonly deep?: boolean;
   readonly web?: RoomWebToolkit;
   readonly historySearch?: RoomHistorySearchToolkit;
+  readonly projectInfo?: RoomProjectInfoToolkit;
   readonly images?: readonly ImageContent[];
   readonly deadlineMs?: number;
 }
@@ -475,7 +477,11 @@ function createRuntimeAccessor(config: ModelConfig, roomDataDir: string, registe
   };
 }
 
-function buildRoomTools(web?: RoomWebToolkit, historySearch?: RoomHistorySearchToolkit): Tool[] {
+function buildRoomTools(
+  web?: RoomWebToolkit,
+  historySearch?: RoomHistorySearchToolkit,
+  projectInfo?: RoomProjectInfoToolkit,
+): Tool[] {
   const tools: Tool[] = [];
   if (web) {
     if (web.hasSearch) {
@@ -521,6 +527,23 @@ function buildRoomTools(web?: RoomWebToolkit, historySearch?: RoomHistorySearchT
           limit: { type: "number", description: "Maximum number of hits to return (1 to 12, default 8)." },
         },
         required: ["query"],
+        additionalProperties: false,
+      } as unknown as Tool["parameters"],
+    });
+  }
+  if (projectInfo) {
+    tools.push({
+      name: "project_info",
+      description: "Read this bot's own up-to-date project architecture, human-maintained changelog, live release info, and current model selection ONLY when the user asks about the bot's design, recent updates/changes, or which models it uses. Do NOT call for ordinary chat.",
+      parameters: {
+        type: "object",
+        properties: {
+          section: {
+            type: "string",
+            enum: ["summary", "design", "updates", "models"],
+            description: "Which aspect to inspect (default: summary).",
+          },
+        },
         additionalProperties: false,
       } as unknown as Tool["parameters"],
     });
@@ -653,6 +676,7 @@ async function executeRoomToolCall(
   call: ToolCall,
   web: RoomWebToolkit | undefined,
   historySearch: RoomHistorySearchToolkit | undefined,
+  projectInfo: RoomProjectInfoToolkit | undefined,
   remainingAfterAssistant: number,
   perCallTokens: number,
   seenCalls: Set<string>,
@@ -790,6 +814,31 @@ async function executeRoomToolCall(
       });
     }
 
+    if (call.name === "project_info" && projectInfo) {
+      const rawSection = typeof call.arguments?.section === "string" ? call.arguments.section.trim() : "summary";
+      const section: RoomProjectInfoSection = rawSection === "design" || rawSection === "updates" || rawSection === "models"
+        ? rawSection
+        : "summary";
+      const callKey = `project_info:${section}`;
+      if (seenCalls.has(callKey)) {
+        return makeResult({
+          duplicate: true,
+          note: "Already inspected this project info section earlier in this turn; answer naturally from existing evidence.",
+        }, false);
+      }
+      if (remainingAfterAssistant < TOOL_ROUND_SAFETY_RESERVE) {
+        return makeResult({
+          error: "context_budget_tight",
+          note: "Context budget is tight; answer directly using evidence already gathered.",
+        }, true);
+      }
+      seenCalls.add(callKey);
+      return makeResult({
+        ...projectInfo.query(section),
+        note: "Verified public runtime info for this bot. Answer naturally in your character's voice without reading raw JSON keys or sounding like customer support; never claim access to secrets, .env, or server paths.",
+      });
+    }
+
     return makeResult({ error: "unsupported_tool" }, true);
   } catch (error) {
     if (signal.aborted) throw error;
@@ -907,7 +956,8 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
     const maxSegments = options.maxSegments ?? (deep ? ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS : 2);
     const web = options.web;
     const historySearch = options.historySearch;
-    const tools: Tool[] = buildRoomTools(web, historySearch);
+    const projectInfo = options.projectInfo;
+    const tools: Tool[] = buildRoomTools(web, historySearch, projectInfo);
     const allowStructuredSearchReserve = !deep && Boolean(web?.hasSearch);
     const targetMaxTokens = deep
       ? Math.max(1, Math.min(Math.max(config.maxTokens, 4096), ROOM_LIFECYCLE_DEEP_MAX_TOKENS))
@@ -922,6 +972,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
     const hasSearchTools = Boolean(web?.hasSearch);
     const hasFetchTool = Boolean(web);
     const hasHistorySearch = Boolean(historySearch);
+    const hasProjectInfo = Boolean(projectInfo);
     const visionUnconfiguredNote = hasImages && !hasVisionModel(config)
       ? "用户本次附带了图片，但当前模型未启用看图（多模态）能力；请坦诚告知无法查看图片，绝不猜测图片内容，并继续回答文字问题（如有）。"
       : undefined;
@@ -932,6 +983,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
       hasSearchTools,
       hasFetchTool,
       hasHistorySearch,
+      hasProjectInfo,
       ...(visionUnconfiguredNote ? { extraImageNote: visionUnconfiguredNote } : {}),
     });
     let currentSystemPrompt = prepared.systemPrompt;
@@ -1062,7 +1114,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           ? result.content.filter((item): item is ToolCall => item.type === "toolCall").slice(0, ROOM_MAX_TOOL_CALLS_PER_ROUND)
           : [];
 
-        if (toolCalls.length > 0 && (web || historySearch)) {
+        if (toolCalls.length > 0 && (web || historySearch || projectInfo)) {
           usedAnyTools = true;
           if (toolCalls.some(call => call.name === "web_search" || call.name === "web_fetch")) {
             usedWebTools = true;
@@ -1073,7 +1125,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           const perCallTokens = Math.floor(usableTokens / Math.max(1, toolCalls.length));
           const toolResults = await Promise.all(
             toolCalls.map(call => executeRoomToolCall(
-              call, web, historySearch, remainingAfterAssistant, perCallTokens, seenCalls, signal, turnDeadline,
+              call, web, historySearch, projectInfo, remainingAfterAssistant, perCallTokens, seenCalls, signal, turnDeadline,
             )),
           );
           currentMessages.push(...toolResults);

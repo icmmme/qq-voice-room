@@ -9,6 +9,7 @@ import { parseRoomQqMessage } from "./qq-message.js";
 import type { RoomQqSettings } from "./qq-config.js";
 import { checkedWorkerQueue, RoomWorkerDeliveryError, workerDeliveryModes } from "./qq-config.js";
 import { VoiceRoom, type RoomLifecycleModelPort } from "./runtime.js";
+import type { RoomProjectInfoToolkit } from "./project-info.js";
 import type { RoomAmbientPlanner } from "./participation-planner.js";
 import type { RoomWebToolkit } from "./web.js";
 import type { RoomImageFetcher } from "./image.js";
@@ -84,6 +85,7 @@ export async function startRoomQq(settings: RoomQqSettings,
       digestGenerator?: (ctx: DigestGenerationContext, signal: AbortSignal) => Promise<DigestGenerateResult>;
       digestRenderer?: (payload: DailyDigestPayload) => Promise<readonly [Buffer, Buffer]>;
       onDigestNotice?: (notice: DigestNotice) => void;
+      projectInfo?: RoomProjectInfoToolkit;
     },
   onNotice: (notice: RoomQqNotice) => void = () => {},
   voice?: { synthesize: RoomDependencies["synthesize"] },
@@ -196,6 +198,7 @@ export async function startRoomQq(settings: RoomQqSettings,
       ...(deps.imageFetcher ? { imageFetcher: deps.imageFetcher } : {}),
       ...(memoryStore ? { memoryStore } : {}),
       ...(memoryDistiller ? { memoryDistiller } : {}),
+      ...(deps.projectInfo ? { projectInfo: deps.projectInfo } : {}),
       apiTimeoutMs: settings.apiTimeoutMs,
       closePolicy, dispatch: async request => {
         if (closing || request.signal.aborted) throw new RoomSendError("rejected");
