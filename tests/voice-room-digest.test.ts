@@ -97,6 +97,7 @@ test("readRoomDigestConfig handles defaults, AI Studio auto-enable, placeholders
   assert.equal(defaults.hour, 8);
   assert.equal(defaults.minute, 0);
   assert.equal(defaults.timeZone, "Asia/Shanghai");
+  assert.equal(defaults.thinkingEffort, "medium");
   assert.deepEqual(defaults.domains, DEFAULT_DIGEST_DOMAINS);
   assert.equal(defaults.dedicated, undefined);
 
@@ -188,15 +189,19 @@ test("parseDailyDigestPayload rejects duplicate covered terms and privacy violat
   );
 });
 
-test("createDailyDigestGenerator retries 429/503 once, falls back to PA_MODEL, and hides secrets", async () => {
+test("createDailyDigestGenerator retries 429/503 up to 2 times, sets token budgets, falls back to PA_MODEL, and hides secrets", async () => {
   const secretKey = "AIzaTestSecretKeyShouldNeverLeak999";
   const fallbackKey = "sk-FallbackSecretKeyShouldNeverLeak888";
-  const calls: Array<{ url: string; model: string; reasoningEffort?: unknown }> = [];
+  const calls: Array<{ url: string; model: string; maxTokens?: number; reasoningEffort?: unknown }> = [];
 
   const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    const body = JSON.parse(String(init?.body ?? "{}")) as { model: string; reasoning_effort?: unknown };
-    calls.push({ url, model: body.model, reasoningEffort: body.reasoning_effort });
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      model: string;
+      max_tokens?: number;
+      reasoning_effort?: unknown;
+    };
+    calls.push({ url, model: body.model, maxTokens: body.max_tokens, reasoningEffort: body.reasoning_effort });
     if (calls.length === 1) {
       return new Response("rate limit", { status: 429 });
     }
@@ -228,14 +233,15 @@ test("createDailyDigestGenerator retries 429/503 once, falls back to PA_MODEL, a
   assert.equal(retried.providerUsed, "dedicated");
   assert.equal(retried.modelId, DEFAULT_DIGEST_MODEL_ID);
   assert.equal(calls.length, 2);
+  assert.equal(calls[0]!.maxTokens, 16384);
   assert.equal(calls[0]!.reasoningEffort, "high");
 
-  // Now dedicated consistently fails -> automatic fallback to primary model
+  // Now dedicated consistently fails -> 3 dedicated attempts then automatic fallback to primary model
   calls.length = 0;
   const fallbackFetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    const body = JSON.parse(String(init?.body ?? "{}")) as { model: string };
-    calls.push({ url, model: body.model });
+    const body = JSON.parse(String(init?.body ?? "{}")) as { model: string; max_tokens?: number };
+    calls.push({ url, model: body.model, maxTokens: body.max_tokens });
     if (url.startsWith(DEFAULT_AI_STUDIO_BASE_URL)) {
       return new Response("unavailable", { status: 503 });
     }
@@ -253,10 +259,19 @@ test("createDailyDigestGenerator retries 429/503 once, falls back to PA_MODEL, a
   const fellBack = await generator2(ctx, new AbortController().signal);
   assert.equal(fellBack.providerUsed, "fallback");
   assert.equal(fellBack.modelId, "primary-model");
-  assert.equal(calls.length, 3); // 2 dedicated attempts + 1 fallback
+  assert.equal(calls.length, 4); // 3 dedicated attempts + 1 fallback
+  assert.equal(calls[3]!.maxTokens, 8192);
 
-  // Both failing must throw without leaking keys
-  const failFetch = (async () => new Response("bad", { status: 502 })) as typeof fetch;
+  // Both failing must throw combined diagnostic without leaking keys
+  const failFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.startsWith(DEFAULT_AI_STUDIO_BASE_URL)) {
+      return new Response("bad", { status: 503 });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ finish_reason: "length", message: { content: "" } }],
+    }), { status: 200 });
+  }) as typeof fetch;
   const failingGen = createDailyDigestGenerator({
     config,
     fallbackModel: { baseUrl: "https://fallback.example.org/v1", modelId: "primary-model", apiKey: fallbackKey },
@@ -267,6 +282,7 @@ test("createDailyDigestGenerator retries 429/503 once, falls back to PA_MODEL, a
     () => failingGen(ctx, new AbortController().signal),
     (err: unknown) => {
       assert.ok(err instanceof Error);
+      assert.equal(err.message, "dedicated=http-503; fallback=empty-content(length)");
       assert.ok(!err.message.includes(secretKey));
       assert.ok(!err.message.includes(fallbackKey));
       return true;

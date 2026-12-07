@@ -390,21 +390,24 @@ export function parseDailyDigestPayload(
   });
 }
 
-function extractChatCompletionText(data: unknown): string {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return "";
+function extractChatCompletionMeta(data: unknown): { readonly text: string; readonly finishReason: string } {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return { text: "", finishReason: "" };
   const choices = (data as { choices?: unknown }).choices;
-  if (!Array.isArray(choices) || choices.length === 0) return "";
-  const message = (choices[0] as { message?: unknown })?.message as { content?: unknown } | undefined;
+  if (!Array.isArray(choices) || choices.length === 0) return { text: "", finishReason: "" };
+  const first = choices[0] as { message?: unknown; finish_reason?: unknown } | undefined;
+  const finishReason = typeof first?.finish_reason === "string" ? first.finish_reason : "";
+  const message = first?.message as { content?: unknown } | undefined;
   const content = message?.content;
-  if (typeof content === "string") return content;
+  if (typeof content === "string") return { text: content, finishReason };
   if (Array.isArray(content)) {
-    return content
+    const text = content
       .map(part => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
         ? (part as { text: string }).text
         : ""))
       .join("");
+    return { text, finishReason };
   }
-  return "";
+  return { text: "", finishReason };
 }
 
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
@@ -443,7 +446,14 @@ class EndpointHttpError extends Error {
   }
 }
 
-/** Creates an async digest generator with 429/503 retry and automatic fallback to the primary model. */
+function summarizeAttemptFailure(error: unknown, attemptTimedOut: boolean): string {
+  if (attemptTimedOut) return "timeout";
+  if (error instanceof EndpointHttpError) return `http-${error.status}`;
+  if (error instanceof DigestGenerationError) return error.message;
+  return "network";
+}
+
+/** Creates an async digest generator with 429/503 retries, per-attempt timeout, and fallback to primary model. */
 export function createDailyDigestGenerator(options: {
   readonly config: RoomDigestConfig;
   readonly fallbackModel: Pick<ModelConfig, "baseUrl" | "modelId" | "apiKey">;
@@ -454,104 +464,132 @@ export function createDailyDigestGenerator(options: {
   const fetchFn = options.fetchImpl ?? fetch;
   const retryDelayMs = options.retryDelayMs ?? 5000;
 
-  const callEndpoint = async (
+  const callEndpointOnce = async (
     endpoint: EndpointSpec,
     systemPrompt: string,
     userPrompt: string,
-    signal: AbortSignal,
+    parentSignal: AbortSignal,
   ): Promise<string> => {
-    const body: Record<string, unknown> = {
-      model: endpoint.modelId,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt },
-      ],
-      temperature: 0.7,
-      max_tokens: 6144,
-      response_format: { type: "json_object" },
-    };
-    if (endpoint.isAiStudio && options.config.thinkingEffort !== "off") {
-      body.reasoning_effort = options.config.thinkingEffort;
+    if (parentSignal.aborted) {
+      throw new DigestGenerationError("aborted", "digest generation aborted");
     }
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error("digest-attempt-timeout"));
+    }, options.config.timeoutMs);
+    const onParentAbort = () => controller.abort(parentSignal.reason);
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
 
-    const res = await fetchFn(`${endpoint.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${endpoint.apiKey}`,
-      },
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (!res.ok) {
-      throw new EndpointHttpError(res.status);
+    try {
+      const body: Record<string, unknown> = {
+        model: endpoint.modelId,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        temperature: 0.7,
+        max_tokens: endpoint.isAiStudio ? 16384 : 8192,
+        response_format: { type: "json_object" },
+      };
+      if (endpoint.isAiStudio && options.config.thinkingEffort !== "off") {
+        body.reasoning_effort = options.config.thinkingEffort;
+      }
+
+      const res = await fetchFn(`${endpoint.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${endpoint.apiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new EndpointHttpError(res.status);
+      }
+      const json = await res.json();
+      const { text, finishReason } = extractChatCompletionMeta(json);
+      if (!text.trim()) {
+        throw new DigestGenerationError("invalid-payload", `empty-content(${finishReason || "unknown"})`);
+      }
+      return text;
+    } catch (error) {
+      if (parentSignal.aborted) {
+        throw new DigestGenerationError("aborted", "digest generation aborted");
+      }
+      if (timedOut) {
+        throw new DigestGenerationError("request-failed", "timeout");
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+      parentSignal.removeEventListener("abort", onParentAbort);
     }
-    const json = await res.json();
-    return extractChatCompletionText(json);
   };
 
   return async (ctx: DigestGenerationContext, signal: AbortSignal): Promise<DigestGenerateResult> => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(new Error("digest-timeout")), options.config.timeoutMs);
-    const onParentAbort = () => controller.abort(signal.reason);
     if (signal.aborted) {
-      clearTimeout(timeout);
       throw new DigestGenerationError("aborted", "digest generation aborted");
     }
-    signal.addEventListener("abort", onParentAbort, { once: true });
+    const { systemPrompt, userPrompt } = buildDigestPrompts(ctx);
+    const dedicated = options.config.dedicated;
+    let dedicatedFailureTag: string | undefined;
 
-    try {
-      const { systemPrompt, userPrompt } = buildDigestPrompts(ctx);
-      const dedicated = options.config.dedicated;
-
-      if (dedicated) {
-        const spec: EndpointSpec = {
-          ...dedicated,
-          isAiStudio: new URL(dedicated.baseUrl).hostname === "generativelanguage.googleapis.com",
-        };
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            const raw = await callEndpoint(spec, systemPrompt, userPrompt, controller.signal);
-            const payload = parseDailyDigestPayload(raw, ctx, options.permitsText);
-            return { payload, providerUsed: "dedicated", modelId: spec.modelId };
-          } catch (error) {
-            if (signal.aborted) {
-              throw new DigestGenerationError("aborted", "digest generation aborted");
-            }
-            const shouldRetry = attempt === 0 && (
-              (error instanceof EndpointHttpError && isRetryableStatus(error.status))
-              || (!(error instanceof EndpointHttpError) && !(error instanceof DigestGenerationError))
-            );
-            if (shouldRetry) {
-              await abortableDelay(retryDelayMs, controller.signal);
-              continue;
-            }
-            break;
-          }
-        }
-      }
-
-      const fallbackSpec: EndpointSpec = {
-        baseUrl: options.fallbackModel.baseUrl.replace(/\/$/, ""),
-        modelId: options.fallbackModel.modelId,
-        apiKey: options.fallbackModel.apiKey,
-        isAiStudio: false,
+    if (dedicated) {
+      const spec: EndpointSpec = {
+        ...dedicated,
+        isAiStudio: new URL(dedicated.baseUrl).hostname === "generativelanguage.googleapis.com",
       };
-      try {
-        const raw = await callEndpoint(fallbackSpec, systemPrompt, userPrompt, controller.signal);
-        const payload = parseDailyDigestPayload(raw, ctx, options.permitsText);
-        return { payload, providerUsed: "fallback", modelId: fallbackSpec.modelId };
-      } catch (error) {
-        if (signal.aborted) {
-          throw new DigestGenerationError("aborted", "digest generation aborted");
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const raw = await callEndpointOnce(spec, systemPrompt, userPrompt, signal);
+          const payload = parseDailyDigestPayload(raw, ctx, options.permitsText);
+          return { payload, providerUsed: "dedicated", modelId: spec.modelId };
+        } catch (error) {
+          if (signal.aborted) {
+            throw new DigestGenerationError("aborted", "digest generation aborted");
+          }
+          const timedOut = error instanceof DigestGenerationError && error.message === "timeout";
+          dedicatedFailureTag = summarizeAttemptFailure(error, timedOut);
+          const shouldRetry = attempt < 2 && (
+            timedOut
+            || (error instanceof EndpointHttpError && isRetryableStatus(error.status))
+            || (!(error instanceof EndpointHttpError) && !(error instanceof DigestGenerationError))
+          );
+          if (shouldRetry) {
+            await abortableDelay(retryDelayMs * (attempt + 1), signal);
+            continue;
+          }
+          break;
         }
-        if (error instanceof DigestGenerationError) throw error;
-        const code = error instanceof EndpointHttpError ? `http-${error.status}` : "network";
-        throw new DigestGenerationError("request-failed", `digest generation failed (${code})`);
       }
-    } finally {
-      clearTimeout(timeout);
-      signal.removeEventListener("abort", onParentAbort);
+    }
+
+    const fallbackSpec: EndpointSpec = {
+      baseUrl: options.fallbackModel.baseUrl.replace(/\/$/, ""),
+      modelId: options.fallbackModel.modelId,
+      apiKey: options.fallbackModel.apiKey,
+      isAiStudio: false,
+    };
+    try {
+      const raw = await callEndpointOnce(fallbackSpec, systemPrompt, userPrompt, signal);
+      const payload = parseDailyDigestPayload(raw, ctx, options.permitsText);
+      return { payload, providerUsed: "fallback", modelId: fallbackSpec.modelId };
+    } catch (error) {
+      if (signal.aborted) {
+        throw new DigestGenerationError("aborted", "digest generation aborted");
+      }
+      const timedOut = error instanceof DigestGenerationError && error.message === "timeout";
+      const fallbackTag = summarizeAttemptFailure(error, timedOut);
+      const reason = dedicatedFailureTag
+        ? `dedicated=${dedicatedFailureTag}; fallback=${fallbackTag}`
+        : fallbackTag;
+      if (error instanceof DigestGenerationError) {
+        throw new DigestGenerationError(error.code, reason);
+      }
+      throw new DigestGenerationError("request-failed", reason);
     }
   };
 }

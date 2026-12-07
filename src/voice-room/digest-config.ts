@@ -92,7 +92,7 @@ function parseDomains(raw: string | undefined): readonly string[] {
 }
 
 function parseThinkingEffort(raw: string | undefined): DigestThinkingEffort {
-  if (raw === undefined || raw.trim() === "") return "high";
+  if (raw === undefined || raw.trim() === "") return "medium";
   const normalized = raw.trim().toLowerCase();
   if (normalized === "off" || normalized === "low" || normalized === "medium" || normalized === "high") {
     return normalized;
