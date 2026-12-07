@@ -148,11 +148,19 @@ test("sanitizeDigestSvg strips unsafe SVG constructs and normalizes clean SVGs",
   assert.ok(clean.svg.includes('width="680" height="260"'));
   assert.ok(clean.svg.includes('font-family="Noto Sans SC, sans-serif"'));
 
+  const withXmlns = sanitizeDigestSvg(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 260"><rect width="10" height="10"/></svg>',
+    "测试词",
+  );
+  assert.equal(withXmlns.usedFallback, false);
+  assert.ok(withXmlns.svg.includes("<rect"));
+
   for (const unsafe of [
     '<svg viewBox="0 0 680 260"><script>alert(1)</script></svg>',
     '<svg viewBox="0 0 680 260"><foreignObject><div>hi</div></foreignObject></svg>',
     '<svg viewBox="0 0 680 260"><image href="https://evil.test/x.png"/></svg>',
     '<svg viewBox="0 0 680 260" onload="fetch()"><rect/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a href="https://evil.test">x</a></svg>',
     "not an svg at all",
   ]) {
     const res = sanitizeDigestSvg(unsafe, "降级标题");

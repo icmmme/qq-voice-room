@@ -59,6 +59,7 @@ export class DigestGenerationError extends Error {
 }
 
 const SVG_FORBIDDEN_RE = /<script\b|<foreignObject\b|<iframe\b|<object\b|<embed\b|<image\b|javascript:|\son[a-z]+\s*=|https?:\/\/|data:/i;
+const STANDARD_SVG_XMLNS_RE = /\bxmlns(?::xlink)?\s*=\s*(?:"http:\/\/www\.w3\.org\/(?:2000\/svg|1999\/xlink)"|'http:\/\/www\.w3\.org\/(?:2000\/svg|1999\/xlink)')/gi;
 const MAX_SVG_CHARS = 16_384;
 
 function escapeXml(value: string): string {
@@ -104,7 +105,8 @@ export function sanitizeDigestSvg(
     return { svg: buildFallbackSvg(fallbackTitle), usedFallback: true };
   }
   const full = match[0];
-  if (!full || full.length > MAX_SVG_CHARS || SVG_FORBIDDEN_RE.test(full)) {
+  const checkTarget = full.replace(STANDARD_SVG_XMLNS_RE, "");
+  if (!full || full.length > MAX_SVG_CHARS || SVG_FORBIDDEN_RE.test(checkTarget)) {
     return { svg: buildFallbackSvg(fallbackTitle), usedFallback: true };
   }
 
