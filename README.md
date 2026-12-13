@@ -1,13 +1,14 @@
 # QQ Voice Room
 
-一个基于 OneBot v11 的独立 QQ 群聊实验项目：让两个拥有独立公开人设的 AI 角色作为群友共处一室。支持单 `@` / 双 `@` 顺序回复、自然插话、自主联网检索与链接解读、多模态看图与近期图片追问、作用域长期记忆、Fish Audio 语音合成，以及双号互助自愈与移动端扫码门户。
+一个基于 OneBot v11 的独立 QQ 群聊实验项目：让两个拥有独立公开人设的 AI 角色作为群友共处一室。支持单 `@` / 双 `@` 顺序回复、自然插话、低延迟自主联网检索与链接解读、多模态看图与近期图片追问、L1–L4 作用域分层记忆、每日跨领域技术词卡、运行态项目自知、Fish Audio 语音合成，以及双号互助自愈与移动端扫码门户。
 
 ## 核心能力
 
 - **双角色协同与投递策略**：支持 `@` 单个或同时 `@` 两个角色按顺序回复；短聊天保持自然气泡 + 可选 Fish Audio 语音（`deliveryMode: "both"`），长篇分析与深度解读自动打包为 QQ 合并转发卡片（零语音）。
-- **自主联网与深度解读**：直接 `@` 请求自主配备 `web_search`（支持 Bocha / Exa / Tavily 自动降级）与 `web_fetch`（支持 GitHub REST API、FxTwitter、Jina Reader 与 HTML 回退，内置 SSRF 防护与预算压缩）。
-- **群聊看图与记忆**：默认开启主模型多模态看图（也支持独立 `PA_VISION_MODEL`），图片仅在内存流转、不落盘也不写入 SQLite；支持 10 分钟内的「刚才那张图」追问，以及基于 `room-memory.json` 的房主可控长期记忆。
-- **热更新 Skills**：`skills/<name>/SKILL.md` 遵循 Agent Skills 规范，支持按修改时间热重载。
+- **自主联网与低延迟解读**：直接 `@` 请求自主配备 `web_search`（Bocha / Exa / Tavily 自动降级，5s 单源超时 + 1.5s 对冲竞速 + 4 分钟脱敏 LRU 缓存）与 `web_fetch`（GitHub REST API、FxTwitter、Jina Reader 与 HTML 回退，15 分钟脱敏 LRU 缓存，内置 SSRF 防护与预算压缩）；采用保守深研分档、工具调度轮强制关闭 Thinking（仅终轮/无工具深度轮恢复），单轮最多 3 轮工具调用。
+- **L1–L4 分层记忆与群聊看图**：L1 近期群聊窗口（带时间隔断与 7 天清理）、L2 只读本群历史检索工具 `history_search`、L3/L4 空闲后台自动蒸馏与房主可控 `room-memory.json`；默认开启主模型多模态看图（也支持独立 `PA_VISION_MODEL`），图片仅在内存流转不落盘、不写入 SQLite，支持 10 分钟内的「刚才那张图」追问。
+- **每日跨领域技术词卡**：每天 08:00（`Asia/Shanghai`）按领域 LRU 轮换推送 2 张 1560px 浅暖白社论风长图（Satori + Resvg 子进程隔离渲染 + 原生 SVG 图解）；支持 Antigravity 定时主生成＋视觉验图并通过 loopback `/internal/digest/publish` 桥接发群（`npm run digest:agy`），服务端保留定时兜底，支持 `npm run digest:preview` 本地预览。
+- **项目自知与热更新 Skills**：`skills/<name>/SKILL.md` 及 `skills/project-meta/{overview.md,changelog.md}` 支持按修改时间热重载；内置常驻极简运行态概览与按需只读工具 `project_info`，发版时自动打包脱敏 `release-manifest.json`。
 - **双号高可用与扫码自愈**：支持 60s `get_status` 僵尸号探测与主控自动切换、双号私聊互助发登录二维码（`/room qr`）、私有网卡 `ROOM_WS_HOST` 绑定，以及独立的 `qr-portal` 移动端扫码门户（支持 PushPlus / Server酱微信推送）。
 
 ## 快速开始（离线演示与全量测试）
@@ -26,7 +27,7 @@ npm.cmd run demo
 ## QQ 测试群接入参考
 
 1. 复制 `.env.example` 为 `.env`，将 `examples/voice-room/` 复制到 `local/voice-room/`。把 `ROOM_CONFIG` 设为 `local/voice-room/room.example.json`，在 JSON 中填写群号、房主 QQ 号、两个角色各自账号信息及独立 `dataDir`（公开人设路径相对于该 JSON）。
-2. 在 `.env` 中配置模型接口（`PA_BASE_URL`、`PA_MODEL`、`PA_API_KEY`）与两组独立的 `ROOM_QQ_*_TOKEN`；可选配置联网搜索密钥（`BOCHA_API_KEY` / `EXA_API_KEY` / `TAVILY_API_KEY`）、独立视觉模型（`PA_VISION_MODEL`）或 Fish Audio（`FISH_*`，并将 `deliveryMode` 改为 `both`）。
+2. 在 `.env` 中配置模型接口（`PA_BASE_URL`、`PA_MODEL`、`PA_API_KEY`）与两组独立的 `ROOM_QQ_*_TOKEN`；可选配置联网搜索密钥（`BOCHA_API_KEY` / `EXA_API_KEY` / `TAVILY_API_KEY`）、独立视觉模型（`PA_VISION_MODEL`）、Fish Audio（`FISH_*`，并将 `deliveryMode` 改为 `both`）或每日技术词卡（`DIGEST_*`）。
 3. 两个 NapCat 账号使用 OneBot v11 Universal 反向 WebSocket（array 消息格式），默认分别连接到 `ws://127.0.0.1:3011/room/account-a` 与 `ws://127.0.0.1:3011/room/account-b`（Docker bridge 场景可通过 `ROOM_WS_HOST` 绑定私网 IP）。
 4. 在仓库根目录运行 `npm run room:doctor` 校验配置，确认无误后运行 `npm run room:qq` 启动服务。
 
@@ -38,6 +39,7 @@ npm.cmd run demo
 - `/room mode mention_only|ambient`：切换仅 `@` 触发或自然参与模式
 - `/room stop`：立即中止当前排队与生成任务
 - `/room remember <内容>` / `/room forget <关键词>` / `/room memory`：管理作用域长期记忆
+- `/room digest [status|now|force]`：查看每日词卡状态，或手动立即/强制生成并推送当日词卡
 - `/room qr`：按需触发互助扫码救援
 
 ## 项目起源

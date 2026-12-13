@@ -8,7 +8,7 @@
 
 以后在本地改完代码想推到上海机，**只要跑一条命令**：
 
-- **改了代码（TS 源码 / 测试完上线）**：先在本地执行 `ci:hygiene`、`typecheck` 与全量 `npm test`，再打包上传至 `/opt/voiceroom/releases/<时间-sha>` 并原子切换 `/opt/voiceroom/app` 软链（首次运行会自动迁移旧目录），重启后校验进程 PID 连续稳定，失败则**自动回滚至上一版本**（默认保留最近 5 个版本，且两只 NapCat 容器不断线）：
+- **改了代码（TS 源码 / 测试完上线）**：先在本地执行 `ci:hygiene`、`typecheck` 与全量 `npm test`，自动生成并打包最近提交的脱敏 `release-manifest.json`，再打包上传至 `/opt/voiceroom/releases/<时间-sha>` 并原子切换 `/opt/voiceroom/app` 软链（首次运行会自动迁移旧目录），重启后校验进程 PID 连续稳定，失败则**自动回滚至上一版本**（默认保留最近 5 个版本，且两只 NapCat 容器不断线）：
   ```powershell
   .\deploy\linux\deploy-shanghai.ps1 -SshHost root@你的上海机IP
   ```
@@ -20,7 +20,7 @@
   ```powershell
   .\deploy\linux\deploy-shanghai.ps1 -SshHost root@你的上海机IP -Rollback
   ```
-- **只改了回复词 / `skills/*/SKILL.md`**：**1 秒热重载**，直接同步到当前激活版本的 `skills/`，连 VoiceRoom 进程都不需要重启：
+- **只改了回复词 / `skills/*/SKILL.md` / `skills/project-meta/{overview.md,changelog.md}`**：**1 秒热重载**，直接同步到当前激活版本的 `skills/`，连 VoiceRoom 进程都不需要重启：
   ```powershell
   .\deploy\linux\deploy-shanghai.ps1 -SshHost root@你的上海机IP -SkillsOnly
   ```
@@ -65,18 +65,30 @@ apt-get update && apt-get install -y sing-box
 3. 登录进各自 WebUI（建议用 SSH 端口转发 `ssh -L 6099:127.0.0.1:6099 -L 6100:127.0.0.1:6100 root@上海IP` 本地安全访问，不在云安全组暴露 6099/6100），配置 OneBot11 反向 WebSocket 客户端指向 `ws://127.0.0.1:3011/room/account-a` 与 `ws://127.0.0.1:3011/room/account-b`。
 
 ### 4. 上传私有配置、数据并启动 VoiceRoom
-1. 服务器准备目录 `/etc/voiceroom` 与 `/var/lib/voiceroom/data`，把本地私有文件上传过去（**注意停掉本地 Windows VoiceRoom 进程后再拷贝最新 SQLite**）：
+1. 服务器准备目录 `/etc/voiceroom`、`/var/lib/voiceroom/data` 与 `/opt/voiceroom/fonts`（每日技术词卡渲染需要 `NotoSansSC-Regular.otf` 与 `NotoSansSC-Bold.otf`），把本地私有文件上传过去（**注意停掉本地 Windows VoiceRoom 进程后再拷贝最新 SQLite**）：
    - `room.env` / `fish.env` → `/etc/voiceroom/`（权限设 `chmod 600`）
    - 两份公开人设文件、`/etc/voiceroom/room.lifecycle.json`（将其中的 Windows 路径改成 `/var/lib/voiceroom/data` 与 `/etc/voiceroom/...`）
-   - `room.sqlite`（及如有 `room-memory.json`）→ `/var/lib/voiceroom/data/`
+   - `room.sqlite`（及如有 `room-memory.json`、`digest-history.json`）→ `/var/lib/voiceroom/data/`
 2. 在本地运行一次同步脚本推送程序包：
    ```powershell
    .\deploy\linux\deploy-shanghai.ps1 -SshHost root@你的上海机IP
    ```
-3. 安装并启用 systemd 服务（首次执行一次）：
+3. 安装并启用 systemd 服务（`voiceroom.service` 默认配置 `MemoryHigh=512M` / `MemoryMax=768M` 以保障子进程渲染词卡稳定；首次执行一次）：
    ```bash
    cp voiceroom.service /etc/systemd/system/
    systemctl daemon-reload
    systemctl enable --now voiceroom.service
    journalctl -u voiceroom.service -f
    ```
+
+---
+
+## 备选：本机 Windows NapCat + 后台静默 SSH 隧道
+
+若部分账号暂时保留在本机 Windows NapCat Desktop，可通过 `start-local-napcat-tunnel.ps1` 将上海机的 `127.0.0.1:3011` 隧道转发到本机 `127.0.0.1:3011`（断线 3 秒自动重连）。
+
+为避免 Windows 11 弹出终端窗口，建议使用附带的 `run-hidden.vbs` 搭配计划任务在纯后台静默运行，日志文件默认写入 `%LOCALAPPDATA%\VoiceRoom\tunnel.log`（超过 1 MB 自动轮转为 `.old`）：
+
+```powershell
+wscript.exe //B //Nologo "<仓库目录>\deploy\linux\run-hidden.vbs" "<仓库目录>\deploy\linux\start-local-napcat-tunnel.ps1" -SshHost root@你的上海机IP
+```
