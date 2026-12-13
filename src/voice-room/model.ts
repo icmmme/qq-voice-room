@@ -353,6 +353,23 @@ function stripCharacterPrefix(text: string, characterName?: string): string {
   return rest || text;
 }
 
+const LEAKED_TOOL_MARKUP_PATTERNS: readonly RegExp[] = [
+  /<\s*[｜|]\s*DSML\s*[｜|]\s*calls\b[^>]*>[\s\S]*?(?:<\s*\/\s*[｜|]\s*DSML\s*[｜|]\s*calls\s*>|$)/gi,
+  /<\s*[｜|]\s*DSML\s*[｜|]\s*invoke\b[^>]*>[\s\S]*?(?:<\s*\/\s*[｜|]\s*DSML\s*[｜|]\s*invoke\s*>|$)/gi,
+  /<\s*\/?\s*[｜|]\s*DSML\s*[｜|][^>]*>/gi,
+  /<(?:tool_call|function_call)\b[^>]*>[\s\S]*?(?:<\/(?:tool_call|function_call)\s*>|$)/gi,
+  /<\/?(?:tool_call|function_call)\b[^>]*>/gi,
+];
+
+function stripLeakedToolMarkup(raw: string): { readonly text: string; readonly leaked: boolean } {
+  let cleaned = raw;
+  for (const pattern of LEAKED_TOOL_MARKUP_PATTERNS) {
+    cleaned = cleaned.replace(pattern, "");
+  }
+  const leaked = cleaned !== raw || /<\s*\/?\s*[｜|]\s*DSML\s*[｜|]|<\/?(?:tool_call|function_call)\b/i.test(cleaned);
+  return { text: cleaned.replace(/\n{3,}/g, "\n\n").trim(), leaked };
+}
+
 /**
  * Natural plain-text parser for lifecycle replies, supporting `[SKIP]`, free Chinese prose
  * (with semantic chunking for long replies), and backwards-compatible JSON answers.
@@ -372,7 +389,12 @@ export function parseNaturalLifecycleAnswer(
   const rawText = extractAssistantText(content);
   if (!rawText.trim()) throw new RoomModelError("empty");
 
-  const trimmed = rawText.trim();
+  const stripped = stripLeakedToolMarkup(rawText);
+  if (stripped.leaked && !stripped.text) {
+    throw new RoomModelError("invalid-schema");
+  }
+  const trimmed = stripped.text;
+  if (!trimmed) throw new RoomModelError("empty");
   if (/^\[?SKIP\]?$/i.test(trimmed)) return Object.freeze({ kind: "skip" });
 
   if (trimmed.startsWith("{") || /^```(?:json)?\s*\{/i.test(trimmed)) {
@@ -1037,11 +1059,13 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
         : undefined;
       const seenCalls = new Set<string>();
       const totalRounds = tools.length > 0 ? ROOM_MAX_TOOL_ROUNDS + 1 : 1;
+      let maxLoopRounds = totalRounds;
       let disableToolsFallback = false;
+      let dsmlRecoveryAttempted = false;
       let usedWebTools = false;
       let usedAnyTools = false;
       let softBrakeNudged = false;
-      for (let round = 0; round < totalRounds; round++) {
+      for (let round = 0; round < maxLoopRounds; round++) {
         signal.throwIfAborted();
         if (round > 0) {
           compactToolResultsToBudget(currentSystemPrompt, currentMessages, inputBudget);
@@ -1054,7 +1078,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           softBrakeNudged = true;
           currentMessages.push({
             role: "user",
-            content: "（搜索次数或剩余时间已到，请直接基于上面已经查到的资料完成回答；没查到的部分如实说明。）",
+            content: "（搜索次数或剩余时间已到，工具调用已关闭。严禁输出任何工具调用、XML 或 <｜DSML｜...> 标记，请直接基于上面已经查到的资料用自然中文完成回答；没查到的部分如实说明。）",
             timestamp: Date.now(),
           });
         }
@@ -1137,6 +1161,22 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
             )),
           );
           currentMessages.push(...toolResults);
+          continue;
+        }
+
+        const leakCheck = stripLeakedToolMarkup(extractAssistantText(result.content));
+        if (result.stopReason === "stop" && leakCheck.leaked && !leakCheck.text && !dsmlRecoveryAttempted) {
+          dsmlRecoveryAttempted = true;
+          disableToolsFallback = true;
+          softBrakeNudged = true;
+          currentMessages.push({
+            role: "user",
+            content: "（上一轮误输出了内部工具调用标记，工具调用现已关闭。严禁输出任何 <｜DSML｜...>、<tool_call> 或 XML 标签，请直接基于上面已经查到的资料用自然中文完成回答；没查到的部分如实说明。）",
+            timestamp: Date.now(),
+          });
+          if (round + 1 >= maxLoopRounds) {
+            maxLoopRounds = round + 2;
+          }
           continue;
         }
 

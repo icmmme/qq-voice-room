@@ -6,8 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  parseNaturalLifecycleAnswer,
   ROOM_MAX_TOOL_ROUNDS,
   roomLifecycleGenerator,
+  RoomModelError,
 } from "../src/voice-room/model.js";
 import type { RoomPrompt } from "../src/voice-room/types.js";
 import {
@@ -354,4 +356,81 @@ test("web latency constants and conservative isDeepRequest defaults match spec",
   assert.equal(isDeepRequest("分析并对比这两种方案架构原理和源码实现", false), true);
   assert.equal(isDeepRequest("DeepSeek V4 最新版本号是多少", false), false);
   assert.equal(isDeepRequest("查一下今天什么日子", false), false);
+});
+
+test("parseNaturalLifecycleAnswer strips mixed DSML/tool markup and rejects pure markup leaks", () => {
+  const mixed = parseNaturalLifecycleAnswer("stop", [{
+    type: "text",
+    text: "moeru-ai/airi 是一个用 TypeScript/Vue 做的开源虚拟主播交互容器。\n< | DSML | calls>\n< | DSML | invoke name=\"web_fetch\">\n< | DSML | parameter name=\"url\" string=\"true\">https://airi.moeru.ai/docs/en/docs/overview/</ | DSML | parameter>\n</ | DSML | invoke>\n</ | DSML | calls>",
+  }], { maxSegments: 4, maxChars: 500, deep: true });
+  assert.deepEqual(mixed, {
+    kind: "reply",
+    segments: ["moeru-ai/airi 是一个用 TypeScript/Vue 做的开源虚拟主播交互容器。"],
+  });
+
+  for (const pureLeak of [
+    "<｜DSML｜calls><｜DSML｜invoke name=\"web_fetch\"><｜DSML｜parameter name=\"url\" string=\"true\">https://airi.moeru.ai/docs/en/docs/overview/</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>",
+    "< | DSML | calls>\n< | DSML | invoke name=\"web_fetch\">\n</ | DSML | invoke>\n</ | DSML | calls>",
+    "<tool_call>{\"name\":\"web_fetch\",\"arguments\":{\"url\":\"https://example.com\"}}</tool_call>",
+  ]) {
+    assert.throws(
+      () => parseNaturalLifecycleAnswer("stop", [{ type: "text", text: pureLeak }], {
+        maxSegments: 4,
+        maxChars: 500,
+        deep: true,
+      }),
+      error => error instanceof RoomModelError && error.code === "invalid-schema",
+    );
+  }
+});
+
+test("roomLifecycleGenerator recovers with one clean prose retry when final round leaks pure DSML", async () => {
+  const leakedDsml = "< | DSML | calls>\n< | DSML | invoke name=\"web_fetch\">\n< | DSML | parameter name=\"url\" string=\"true\">https://airi.moeru.ai/docs/en/docs/overview/</ | DSML | parameter>\n</ | DSML | invoke>\n</ | DSML | calls>";
+  const queue: PlannedResponse[] = [
+    { kind: "tool-calls", calls: [{ id: "tc-1", name: "web_search", arguments: JSON.stringify({ query: "moeru-ai/airi github" }) }] },
+    { kind: "tool-calls", calls: [{ id: "tc-2", name: "web_fetch", arguments: JSON.stringify({ url: "https://github.com/moeru-ai/airi" }) }] },
+    { kind: "tool-calls", calls: [{ id: "tc-3", name: "web_fetch", arguments: JSON.stringify({ url: "https://github.com/moeru-ai/airi/blob/main/README.md" }) }] },
+    { kind: "text", text: leakedDsml },
+    { kind: "text", text: "moeru-ai/airi 是开源的 AI 虚拟伙伴项目，支持跨平台桌面端与 Web 端实时语音交互。" },
+  ];
+  const mock = await startMockSseServer(queue);
+  const dir = mkdtempSync(join(tmpdir(), "qq-dsml-recover-"));
+  try {
+    const generate = roomLifecycleGenerator({
+      baseUrl: mock.baseUrl,
+      modelId: "deepseek-v4-pro",
+      apiKey: "test-key",
+      contextWindow: 16384,
+      maxTokens: 1024,
+      requestTimeoutMs: 10000,
+      thinkingMode: "auto",
+    }, dir);
+
+    const web: RoomWebToolkit = {
+      hasSearch: true,
+      search: async q => [{ title: q, url: "https://github.com/moeru-ai/airi", snippet: "airi overview" }],
+      fetchUrl: async url => ({ kind: "github", url, title: "moeru-ai/airi", content: "README summary", truncated: false }),
+    };
+
+    const recovered = await generate(makeTestPrompt("moeru-ai/airi 看一下github这个项目"), new AbortController().signal, 500, {
+      deep: true,
+      web,
+    });
+    assert.deepEqual(recovered, {
+      kind: "reply",
+      segments: ["moeru-ai/airi 是开源的 AI 虚拟伙伴项目，支持跨平台桌面端与 Web 端实时语音交互。"],
+    });
+    assert.equal(mock.requests.length, 5);
+    assert.equal(mock.requests[4]!.tools?.length ?? 0, 0);
+
+    // If recovery round STILL leaks pure DSML, fail closed with invalid-schema instead of sending raw markup
+    queue.push({ kind: "text", text: leakedDsml }, { kind: "text", text: leakedDsml });
+    await assert.rejects(
+      () => generate(makeTestPrompt("测试二次泄漏拦截"), new AbortController().signal, 500, { deep: true, web }),
+      error => error instanceof RoomModelError && error.code === "invalid-schema",
+    );
+  } finally {
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
