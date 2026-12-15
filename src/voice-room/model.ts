@@ -487,6 +487,18 @@ function createRuntimeAccessor(config: ModelConfig, roomDataDir: string, registe
           }],
         });
         await runtime.setRuntimeApiKey("room-provider", config.apiKey);
+        if (config.fallbackBaseUrl && config.fallbackModelId && config.fallbackApiKey) {
+          runtime.registerProvider("room-fallback-provider", {
+            baseUrl: config.fallbackBaseUrl, api: "openai-completions", models: [{
+              id: config.fallbackModelId, name: config.fallbackModelId, reasoning: false,
+              input: config.modelSupportsVision !== false ? ["text", "image"] : ["text"],
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+              contextWindow: config.contextWindow, maxTokens: registeredMaxTokens,
+              compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: "max_tokens" },
+            }],
+          });
+          await runtime.setRuntimeApiKey("room-fallback-provider", config.fallbackApiKey);
+        }
         if (config.visionModelId) {
           runtime.registerProvider("room-vision-provider", {
             baseUrl: config.visionBaseUrl ?? config.baseUrl, api: "openai-completions", models: [{
@@ -877,13 +889,79 @@ async function executeRoomToolCall(
   }
 }
 
+type RegisteredRoomModel = NonNullable<ReturnType<ModelRuntime["getModel"]>>;
+
+function getFallbackModel(runtime: ModelRuntime, config: ModelConfig): RegisteredRoomModel | undefined {
+  if (!config.fallbackBaseUrl || !config.fallbackModelId || !config.fallbackApiKey) return undefined;
+  return runtime.getModel("room-fallback-provider", config.fallbackModelId);
+}
+
+/** Runs a single-turn JSON request on primary `room-provider` with automatic fallback to `room-fallback-provider`. */
+async function completeSingleTurnWithFallback(options: {
+  runtime: ModelRuntime;
+  config: ModelConfig;
+  systemPrompt: string;
+  userMessages: Message[];
+  maxTokens: number;
+  timeoutMs: number;
+  signal: AbortSignal;
+  stage?: "reply" | "voice-translation";
+}): Promise<{ result: AssistantMessage; diagnostic: RoomModelDiagnostics }> {
+  const { runtime, config, systemPrompt, userMessages, maxTokens, timeoutMs, signal, stage } = options;
+  const primaryModel = runtime.getModel("room-provider", config.modelId)!;
+  const fallbackModel = getFallbackModel(runtime, config);
+  const candidates = fallbackModel ? [primaryModel, fallbackModel] : [primaryModel];
+  const diagStage = stage ?? "reply";
+  let lastDiagnostic = new RoomModelDiagnostics(diagStage, maxTokens, false);
+  let lastError: unknown;
+
+  for (const candidate of candidates) {
+    signal.throwIfAborted();
+    const thinking = resolveThinkingPayload(config, false, candidate.id);
+    const diagnostic = new RoomModelDiagnostics(diagStage, maxTokens, thinking.disableRequested);
+    lastDiagnostic = diagnostic;
+    let result: AssistantMessage;
+    try {
+      result = await runtime.complete(candidate, { systemPrompt, tools: [], messages: userMessages }, {
+        signal, timeoutMs, maxTokens, maxRetries: 0,
+        ...(stage ? {
+          onResponse: response => { try { diagnostic.response(response.status, response.headers); } catch { diagnostic.incomplete(); } },
+          onProviderStreamEvent: event => { try { diagnostic.event(event); } catch { diagnostic.incomplete(); } },
+        } : {}),
+        onPayload: payload => {
+          if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("room-model-payload");
+          return { ...payload, ...thinking.payload, response_format: { type: "json_object" } };
+        },
+      });
+    } catch (error) {
+      if (signal.aborted) throw new RoomModelError("cancelled");
+      lastError = error;
+      continue;
+    }
+    if (stage) {
+      try { diagnostic.result(result); } catch { diagnostic.incomplete(); }
+    }
+    signal.throwIfAborted();
+    if (result.stopReason === "aborted") throw new RoomModelError("cancelled");
+    if (stage && diagnostic.snapshot().provider.finishReason === "content_filter") throw new RoomModelError("incomplete");
+    if (result.stopReason === "error") {
+      lastError = new RoomModelError("request");
+      continue;
+    }
+    return { result, diagnostic };
+  }
+  throw Object.assign(lastError instanceof Error ? lastError : new RoomModelError("request"), {
+    __roomDiagnostic: lastDiagnostic,
+  });
+}
+
 export function roomWorkerVoiceTranslator(config: ModelConfig, roomDataDir: string,
   onFailure: (code: RoomModelFailure, diagnostic: RoomModelDiagnostic) => void = () => {}) {
   const maxTokens = 2048;
   const thinking = resolveThinkingPayload(config, false);
   const getRuntime = createRuntimeAccessor(config, roomDataDir, maxTokens);
   return async (prompt: RoomPrompt, signal: AbortSignal): Promise<string> => {
-    const diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, thinking.disableRequested);
+    let diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, thinking.disableRequested);
     try {
       signal.throwIfAborted();
       const inputBudget = config.contextWindow - maxTokens - 1024;
@@ -893,34 +971,28 @@ export function roomWorkerVoiceTranslator(config: ModelConfig, roomDataDir: stri
       }
       const runtime = await getRuntime();
       signal.throwIfAborted();
-      const model = runtime.getModel("room-provider", config.modelId)!;
       const messages: Message[] = prompt.messages.map(message => ({
         role: "user" as const, content: message.content, timestamp: Date.now(),
       }));
-      let result: AssistantMessage;
-      try {
-        result = await runtime.complete(model, { systemPrompt: prompt.systemPrompt, tools: [], messages }, {
-          signal, timeoutMs: ROOM_MODEL_ROUND_TIMEOUT_MS, maxTokens, maxRetries: 0,
-          onResponse: response => { try { diagnostic.response(response.status, response.headers); } catch { diagnostic.incomplete(); } },
-          onProviderStreamEvent: event => { try { diagnostic.event(event); } catch { diagnostic.incomplete(); } },
-          onPayload: payload => {
-            if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("room-model-payload");
-            return { ...payload, ...thinking.payload, response_format: { type: "json_object" } };
-          },
-        });
-      } catch (error) {
-        if (signal.aborted) throw new RoomModelError("cancelled");
-        throw error;
-      }
-      try { diagnostic.result(result); } catch { diagnostic.incomplete(); }
-      signal.throwIfAborted();
-      if (result.stopReason === "aborted") throw new RoomModelError("cancelled");
-      if (diagnostic.snapshot().provider.finishReason === "content_filter") throw new RoomModelError("incomplete");
-      if (result.stopReason === "error") throw new RoomModelError("request");
-      const parsed = parseRoomAnswer(result.stopReason, result.content);
+      const completed = await completeSingleTurnWithFallback({
+        runtime,
+        config,
+        systemPrompt: prompt.systemPrompt,
+        userMessages: messages,
+        maxTokens,
+        timeoutMs: ROOM_MODEL_ROUND_TIMEOUT_MS,
+        signal,
+        stage: diagnosticStage(prompt),
+      });
+      diagnostic = completed.diagnostic;
+      const parsed = parseRoomAnswer(completed.result.stopReason, completed.result.content);
       if (parsed.kind !== "reply") throw new RoomModelError("invalid-schema");
       return parsed.text;
     } catch (error) {
+      if (error && typeof error === "object" && "__roomDiagnostic" in error
+        && (error as { __roomDiagnostic?: unknown }).__roomDiagnostic instanceof RoomModelDiagnostics) {
+        diagnostic = (error as { __roomDiagnostic: RoomModelDiagnostics }).__roomDiagnostic;
+      }
       const code = signal.aborted ? "cancelled" : error instanceof RoomModelError ? error.code : "request";
       try { onFailure(code, diagnostic.snapshot(signal.aborted)); } catch { /* Observer only. */ }
       if (code === "cancelled") throw new RoomModelError("cancelled");
@@ -932,35 +1004,21 @@ export function roomWorkerVoiceTranslator(config: ModelConfig, roomDataDir: stri
 /** Lightweight background generator for idle L3/L4 room & member memory distillation. */
 export function roomMemoryDistillGenerator(config: ModelConfig, roomDataDir: string): MemoryDistillGenerator {
   const maxTokens = 512;
-  const thinking = resolveThinkingPayload(config, false);
   const getRuntime = createRuntimeAccessor(config, roomDataDir, 1024);
   return async (systemPrompt: string, userMessage: string, signal: AbortSignal): Promise<string> => {
     signal.throwIfAborted();
     const runtime = await getRuntime();
     signal.throwIfAborted();
-    const model = runtime.getModel("room-provider", config.modelId)!;
-    const result = await runtime.complete(
-      model,
-      {
-        systemPrompt,
-        tools: [],
-        messages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
-      },
-      {
-        signal,
-        timeoutMs: 30_000,
-        maxTokens,
-        maxRetries: 0,
-        onPayload: payload => {
-          if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("room-model-payload");
-          return { ...payload, ...thinking.payload, response_format: { type: "json_object" } };
-        },
-      },
-    );
-    signal.throwIfAborted();
-    if (result.stopReason === "aborted") throw new RoomModelError("cancelled");
-    if (result.stopReason === "error") throw new RoomModelError("request");
-    return extractAssistantText(result.content);
+    const completed = await completeSingleTurnWithFallback({
+      runtime,
+      config,
+      systemPrompt,
+      userMessages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
+      maxTokens,
+      timeoutMs: 30_000,
+      signal,
+    });
+    return extractAssistantText(completed.result.content);
   };
 }
 
@@ -1039,11 +1097,19 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
       const runtime = await getRuntime();
       signal.throwIfAborted();
       let currentModel = runtime.getModel(activeProvider, activeModelId)!;
+      const fallbackModel = getFallbackModel(runtime, config);
+      let providerFallbackAttempted = false;
       let visionFallbackAttempted = false;
+      const switchToFallbackProvider = () => {
+        providerFallbackAttempted = true;
+        currentModel = fallbackModel!;
+        currentThinking = resolveThinkingPayload(config, deep, currentModel.id);
+      };
       const switchToTextFallback = () => {
         visionFallbackAttempted = true;
         currentModel = runtime.getModel("room-provider", config.modelId)!;
         currentThinking = primaryThinking;
+        providerFallbackAttempted = false;
         const fallbackPrepared = prepareNaturalRoomPrompt(prompt, {
           deep,
           maxSegments,
@@ -1094,7 +1160,29 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           const usedTokens = estimateTranscriptTokens(currentSystemPrompt, currentMessages);
           if (usedTokens > inputBudget) throw new RoomModelError("context-budget");
           const canVisionFallback = round === 0 && visionEnabled && !visionFallbackAttempted;
+          const canProviderFallback = Boolean(fallbackModel) && !providerFallbackAttempted
+            && currentModel.provider !== "room-fallback-provider";
           const canToolsFallback = round === 0 && allowToolsThisRound && !disableToolsFallback;
+          const tryRecoveryFallback = (): boolean => {
+            if (useDedicatedVision && canVisionFallback) {
+              switchToTextFallback();
+              return true;
+            }
+            if (canProviderFallback) {
+              switchToFallbackProvider();
+              return true;
+            }
+            if (canVisionFallback) {
+              switchToTextFallback();
+              return true;
+            }
+            if (canToolsFallback) {
+              disableToolsFallback = true;
+              allowToolsThisRound = false;
+              return true;
+            }
+            return false;
+          };
           const roundThinking = allowToolsThisRound
             ? resolveThinkingPayload(config, false, currentModel.id, true)
             : currentThinking;
@@ -1118,15 +1206,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
             });
           } catch (error) {
             if (signal.aborted) throw new RoomModelError("cancelled");
-            if (canVisionFallback) {
-              switchToTextFallback();
-              continue;
-            }
-            if (canToolsFallback) {
-              disableToolsFallback = true;
-              allowToolsThisRound = false;
-              continue;
-            }
+            if (tryRecoveryFallback()) continue;
             throw error;
           }
           try { diagnostic.result(result); } catch { diagnostic.incomplete(); }
@@ -1134,15 +1214,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           if (result.stopReason === "aborted") throw new RoomModelError("cancelled");
           if (diagnostic.snapshot().provider.finishReason === "content_filter") throw new RoomModelError("incomplete");
           if (result.stopReason === "error") {
-            if (canVisionFallback) {
-              switchToTextFallback();
-              continue;
-            }
-            if (canToolsFallback) {
-              disableToolsFallback = true;
-              allowToolsThisRound = false;
-              continue;
-            }
+            if (tryRecoveryFallback()) continue;
             throw new RoomModelError("request");
           }
           break;

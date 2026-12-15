@@ -98,7 +98,7 @@ async function main() {
     modelRoundTimeoutSource: "default",
     tools: web.hasSearch ? "web_search,web_fetch" : "web_fetch",
     visionMode: model.visionModelId ? "dedicated" : model.modelSupportsVision !== false ? "primary" : "disabled",
-    providerRetry: "none",
+    providerRetry: model.fallbackModelId ? "primary-then-fallback" : "none",
     memoryEntryCount,
     digestEnabled: digestConfig.enabled,
     digestSchedule: `${String(digestConfig.hour).padStart(2, "0")}:${String(digestConfig.minute).padStart(2, "0")} ${digestConfig.timeZone}`,

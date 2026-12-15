@@ -18,6 +18,9 @@ export interface ModelConfig {
   visionBaseUrl?: string;
   visionApiKey?: string;
   modelSupportsVision?: boolean;
+  fallbackBaseUrl?: string;
+  fallbackModelId?: string;
+  fallbackApiKey?: string;
   tavilyApiKey?: string;
   bochaApiKey?: string;
   exaApiKey?: string;
@@ -101,6 +104,21 @@ export function readModelConfig(env: NodeJS.ProcessEnv = process.env): ModelConf
     : undefined;
   const visionApiKey = optionalSecret(env.PA_VISION_API_KEY, "PA_VISION_API_KEY");
   const modelSupportsVision = booleanSetting(env.PA_MODEL_SUPPORTS_VISION, true, "PA_MODEL_SUPPORTS_VISION");
+  const rawFallbackBaseUrl = env.PA_FALLBACK_BASE_URL?.trim();
+  const rawFallbackModel = env.PA_FALLBACK_MODEL?.trim();
+  const fallbackApiKey = optionalSecret(env.PA_FALLBACK_API_KEY, "PA_FALLBACK_API_KEY");
+  let fallbackBaseUrl: string | undefined;
+  let fallbackModelId: string | undefined;
+  if (rawFallbackBaseUrl || rawFallbackModel || fallbackApiKey) {
+    if (!rawFallbackBaseUrl || !rawFallbackModel || !fallbackApiKey) {
+      throw new Error("如配置备用模型，请同时填写 PA_FALLBACK_BASE_URL、PA_FALLBACK_MODEL 和 PA_FALLBACK_API_KEY。");
+    }
+    if (rawFallbackBaseUrl.includes("example.com") || /replace|your-|example/i.test(rawFallbackModel)) {
+      throw new Error("PA_FALLBACK_BASE_URL 或 PA_FALLBACK_MODEL 仍是示例占位值；暂不使用时请留空。");
+    }
+    fallbackBaseUrl = validateApiBaseUrl(rawFallbackBaseUrl, "PA_FALLBACK_BASE_URL", "PA_FALLBACK_API_KEY");
+    fallbackModelId = rawFallbackModel;
+  }
   const tavilyApiKey = optionalSecret(env.TAVILY_API_KEY, "TAVILY_API_KEY");
   const bochaApiKey = optionalSecret(env.BOCHA_API_KEY, "BOCHA_API_KEY");
   const exaApiKey = optionalSecret(env.EXA_API_KEY, "EXA_API_KEY");
@@ -118,6 +136,7 @@ export function readModelConfig(env: NodeJS.ProcessEnv = process.env): ModelConf
     ...(visionBaseUrl ? { visionBaseUrl } : {}),
     ...(visionApiKey ? { visionApiKey } : {}),
     modelSupportsVision,
+    ...(fallbackBaseUrl ? { fallbackBaseUrl, fallbackModelId, fallbackApiKey } : {}),
     tavilyApiKey,
     bochaApiKey,
     exaApiKey,

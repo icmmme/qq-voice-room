@@ -5,7 +5,7 @@
 ## 核心能力
 
 - **双风格模式（主模式 + 娱乐模式）与投递策略**：默认主模式采用字节级稳定的极简同侪风 System Prompt 与按本轮可用工具动态渲染的单一工具契约；通过 `/room fun on` 或房主自然语言指令可切换显式娱乐模式，恢复完整二次元人设并默认关闭 Thinking。支持 `@` 单个或同时 `@` 两个角色按顺序回复；短聊天保持自然气泡 + 可选 Fish Audio 语音（`deliveryMode: "both"`），长篇分析与深度解读自动打包为 QQ 合并转发卡片（零语音）。
-- **自主联网与低延迟解读**：直接 `@` 请求自主配备 `web_search`（Exa 优先 → Bocha → Tavily 自动降级，5s 单源超时 + 1.5s 对冲竞速 + 4 分钟脱敏 LRU 缓存）与 `web_fetch`（GitHub REST API、FxTwitter、Jina Reader 与 HTML 回退，15 分钟脱敏 LRU 缓存，内置 SSRF 防护与预算压缩）；采用保守深研分档、工具调度轮强制关闭 Thinking（仅终轮/无工具深度轮恢复），单轮最多 3 轮工具调用，并内置 DSML/工具标记泄漏单次重试防护。
+- **自主联网与低延迟解读**：直接 `@` 请求自主配备 `web_search`（Exa → Tavily → Bocha 自动降级，5s 单源超时 + 1.5s 对冲竞速 + 4 分钟脱敏 LRU 缓存）与 `web_fetch`（GitHub REST API、FxTwitter、Jina Reader 与 HTML 回退，15 分钟脱敏 LRU 缓存，内置 SSRF 防护与预算压缩）；采用保守深研分档、工具调度轮强制关闭 Thinking（仅终轮/无工具深度轮恢复），单轮最多 3 轮工具调用，并内置 DSML/工具标记泄漏单次重试防护。
 - **L1–L4 分层记忆与群聊看图**：L1 近期群聊窗口（带时间隔断、7 天清理与语音播报文本去重）、L2 只读本群历史检索工具 `history_search`、L3/L4 空闲增量后台自动蒸馏、画像优先冷启动 Prompt 组装与房主可控 `room-memory.json`；默认开启主模型多模态看图（也支持独立 `PA_VISION_MODEL`），图片仅在内存流转不落盘、不写入 SQLite，支持 10 分钟内的「刚才那张图」追问。
 - **每日跨领域技术词卡**：每天 08:00（`Asia/Shanghai`）按领域 LRU 轮换推送 2 张 1560px 浅暖白社论风长图（Satori + Resvg 子进程隔离渲染 + 原生 SVG 图解）；支持 Antigravity 定时主生成＋视觉验图并通过 loopback `/internal/digest/publish` 桥接发群（`npm run digest:agy`），服务端保留定时兜底，支持 `npm run digest:preview` 本地预览。
 - **项目自知与热更新 Skills**：`skills/<name>/SKILL.md` 及 `skills/project-meta/{overview.md,changelog.md}` 支持按修改时间热重载；内置常驻极简运行态概览与按需只读工具 `project_info`，发版时自动打包脱敏 `release-manifest.json`。
@@ -27,7 +27,7 @@ npm.cmd run demo
 ## QQ 测试群接入参考
 
 1. 复制 `.env.example` 为 `.env`，将 `examples/voice-room/` 复制到 `local/voice-room/`。把 `ROOM_CONFIG` 设为 `local/voice-room/room.example.json`，在 JSON 中填写群号、房主 QQ 号、两个角色各自账号信息及独立 `dataDir`（公开人设路径相对于该 JSON）。
-2. 在 `.env` 中配置模型接口（`PA_BASE_URL`、`PA_MODEL`、`PA_API_KEY`）与两组独立的 `ROOM_QQ_*_TOKEN`；可选配置联网搜索密钥（`BOCHA_API_KEY` / `EXA_API_KEY` / `TAVILY_API_KEY`）、独立视觉模型（`PA_VISION_MODEL`）、Fish Audio（`FISH_*`，并将 `deliveryMode` 改为 `both`）或每日技术词卡（`DIGEST_*`）。
+2. 在 `.env` 中配置模型接口（`PA_BASE_URL`、`PA_MODEL`、`PA_API_KEY`，可选配 `PA_FALLBACK_BASE_URL` / `PA_FALLBACK_MODEL` / `PA_FALLBACK_API_KEY` 作为主路异常时的备用回退路线）与两组独立的 `ROOM_QQ_*_TOKEN`；可选配置联网搜索密钥（`EXA_API_KEY` / `TAVILY_API_KEY` / `BOCHA_API_KEY`）、独立视觉模型（`PA_VISION_MODEL`）、Fish Audio（`FISH_*`，并将 `deliveryMode` 改为 `both`）或每日技术词卡（`DIGEST_*`）。
 3. 两个 NapCat 账号使用 OneBot v11 Universal 反向 WebSocket（array 消息格式），默认分别连接到 `ws://127.0.0.1:3011/room/account-a` 与 `ws://127.0.0.1:3011/room/account-b`（Docker bridge 场景可通过 `ROOM_WS_HOST` 绑定私网 IP）。
 4. 在仓库根目录运行 `npm run room:doctor` 校验配置，确认无误后运行 `npm run room:qq` 启动服务。
 
