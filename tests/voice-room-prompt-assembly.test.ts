@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { WebSocket } from "ws";
 import { checkRoomConfig } from "../src/voice-room/config.js";
 import {
   formatMemberProfileBlock,
@@ -12,7 +13,9 @@ import {
 } from "../src/voice-room/memory.js";
 import { RoomMemoryDistiller } from "../src/voice-room/memory-distiller.js";
 import { prepareNaturalRoomPrompt } from "../src/voice-room/prompt-render.js";
-import { RoomStore } from "../src/voice-room/store.js";
+import { startRoomQq } from "../src/voice-room/qq-server.js";
+import { VoiceRoom } from "../src/voice-room/runtime.js";
+import { RoomStore, type RoomQueuePolicy } from "../src/voice-room/store.js";
 import type { RoomConfig, RoomInput, RoomPrompt } from "../src/voice-room/types.js";
 
 function makeRoomConfig(): RoomConfig {
@@ -183,11 +186,15 @@ test("prepareNaturalRoomPrompt places asker profile near current message, filter
       hasHistorySearch: true,
     });
 
-    // Dynamic profile/room facts stripped from systemPrompt
+    // Dynamic profile/room facts and personaFile stripped from Main Mode systemPrompt
     assert.equal(prepared.systemPrompt.includes("macOS 开发"), false);
     assert.equal(prepared.systemPrompt.includes("Joye-Co/qqbot"), false);
-    assert.ok(prepared.systemPrompt.includes("【消歧原则】"));
-    assert.ok(prepared.systemPrompt.includes("主动搜索是第一直觉"));
+    assert.equal(prepared.systemPrompt.includes("测试人设"), false);
+    assert.ok(prepared.systemPrompt.includes("7c. 指代消歧与画像使用"));
+    assert.ok(prepared.systemPrompt.includes("1b. 主动搜索是第一直觉"));
+    assert.ok(prepared.systemPrompt.includes("- web_search："));
+    assert.ok(prepared.systemPrompt.includes("- history_search："));
+    assert.equal(prepared.systemPrompt.includes("- project_info："), false, "unoffered project_info must be omitted");
 
     // Duplicate audio translation row filtered from 【近期群聊】 while keeping Chinese text row
     assert.ok(prepared.userMessage.includes("Live2D 本身没有官方 MCP。"));
@@ -277,6 +284,293 @@ test("RoomMemoryDistiller incrementally updates and expires non-pinned facts whi
     assert.equal(memoryStore.get(pinnedRule.entry.id, baseTs)?.content, "主人置顶规矩不可修改或过期");
   } finally {
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("prepareNaturalRoomPrompt supports dynamic tool contract pruning and Entertainment Mode override", () => {
+  const prompt: RoomPrompt = {
+    systemPrompt: [
+      "当前角色：朝雾凛",
+      "",
+      "## 角色人设",
+      "傲娇毒舌二次元看板娘，说话带点日语口癖。",
+      "",
+      "## 运行态概览",
+      "项目：VoiceRoom（版本 live-test）",
+    ].join("\n"),
+    messages: [{
+      role: "user",
+      content: JSON.stringify({
+        currentSpeakerId: "10002",
+        targetId: 1,
+        visibleHistory: [{ id: 1, speakerType: "human", speakerId: "20001", ago: "刚刚", text: "@朝雾凛 看看" }],
+      }),
+    }],
+    tools: Object.freeze([]) as readonly [],
+    personaHash: "h",
+    characterId: "rin",
+    accountKey: "account-a",
+    voiceKey: "v-a",
+    targetId: 1,
+  };
+
+  // Offline Main Mode: 0 tools offered -> single offline sentence, no personaFile, Rule 4 peer style active
+  const mainOffline = prepareNaturalRoomPrompt(prompt, {
+    deep: true,
+    maxSegments: 12,
+    maxChars: 4000,
+    hasSearchTools: false,
+    hasFetchTool: false,
+    hasHistorySearch: false,
+    hasProjectInfo: false,
+    entertainmentMode: false,
+  });
+  assert.ok(mainOffline.systemPrompt.includes("## 运行态概览\n项目：VoiceRoom（版本 live-test）"));
+  assert.ok(mainOffline.systemPrompt.includes("本轮无可用工具（离线模式）"));
+  assert.equal(mainOffline.systemPrompt.includes("- web_search："), false);
+  assert.equal(mainOffline.systemPrompt.includes("傲娇毒舌二次元看板娘"), false);
+  assert.ok(mainOffline.systemPrompt.includes("4. 像群里懂技术也懂产品的熟人同侪直接接话"));
+  assert.equal(mainOffline.systemPrompt.includes("## 当前群娱乐模式（已开启）"), false);
+
+  // Entertainment Mode with web tools: injects personaFile + Entertainment override replacing Rule 4
+  const funMode = prepareNaturalRoomPrompt(prompt, {
+    deep: false,
+    maxSegments: 2,
+    maxChars: 4000,
+    hasSearchTools: true,
+    hasFetchTool: true,
+    hasHistorySearch: false,
+    hasProjectInfo: true,
+    entertainmentMode: true,
+  });
+  assert.ok(funMode.systemPrompt.includes("傲娇毒舌二次元看板娘"));
+  assert.ok(funMode.systemPrompt.includes("## 当前群娱乐模式（已开启）"));
+  assert.equal(funMode.systemPrompt.includes("4. 像群里懂技术也懂产品的熟人同侪直接接话"), false);
+  assert.ok(funMode.systemPrompt.includes("- web_search："));
+  assert.ok(funMode.systemPrompt.includes("- project_info："));
+  assert.equal(funMode.systemPrompt.includes("- history_search："), false);
+});
+
+test("VoiceRoom /room fun toggles entertainmentMode and decouples Thinking & Main/Fun prompt assembly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qq-fun-mode-"));
+  const cfg = checkRoomConfig(makeRoomConfig());
+  const queuePolicy: RoomQueuePolicy = { capacity: 20, memberLimit: 20, memberWindowMs: 1000, ttlMs: 10000 };
+  const generatedCalls: Array<{
+    text: string;
+    deep: boolean;
+    entertainmentMode: boolean;
+    systemPrompt: string;
+    hasWeb: boolean;
+  }> = [];
+  let seq = 0;
+
+  const room = new VoiceRoom(join(dir, "room.sqlite"), cfg, {
+    persona: () => "强二次元吐槽人设文本",
+    synthesize: async () => new Uint8Array([1, 2, 3]),
+    permitsText: () => true,
+    permitsPrompt: () => true,
+  }, { execution: "lifecycle" });
+
+  try {
+    for (const c of cfg.characters) room.setOnline(c.accountKey, true);
+    await room.startLifecycleProductionWorker({
+      web: {
+        hasSearch: true,
+        search: async () => [],
+        fetchUrl: async () => null,
+      },
+      model: {
+        generate: async (prompt, _signal, maxChars, options) => {
+          const parsedUser = JSON.parse(prompt.messages[0].content) as {
+            visibleHistory: Array<{ text: string }>;
+          };
+          const natural = prepareNaturalRoomPrompt(prompt, {
+            deep: Boolean(options?.deep),
+            maxSegments: options?.maxSegments ?? 12,
+            maxChars,
+            hasSearchTools: Boolean(options?.web?.hasSearch),
+            hasFetchTool: Boolean(options?.web),
+            hasHistorySearch: Boolean(options?.historySearch),
+            hasProjectInfo: Boolean(options?.projectInfo),
+            entertainmentMode: Boolean(options?.entertainmentMode),
+          });
+          generatedCalls.push({
+            text: parsedUser.visibleHistory.at(-1)?.text ?? "",
+            deep: Boolean(options?.deep),
+            entertainmentMode: Boolean(options?.entertainmentMode),
+            systemPrompt: natural.systemPrompt,
+            hasWeb: Boolean(options?.web),
+          });
+          return { kind: "reply", segments: ["收到"] };
+        },
+      },
+      apiTimeoutMs: 100,
+      closePolicy: { observationCapacity: 32, perAccountCapacity: 16, drainMs: 100, releaseMs: 100, writeWaitMs: 50 },
+      dispatch: async req => {
+        const id = String(660000 + ++seq);
+        req.beforeSend();
+        await req.observe({ kind: "ack", messageId: id });
+        req.released();
+        return id;
+      },
+      beginClose: () => {},
+      sealObservations: async () => {},
+    });
+
+    assert.equal(room.store.entertainmentMode(), false);
+
+    // 1. Main Mode: short non-greeting query ("看看skydive") gets deep=true (final Thinking) + Main Mode prompt
+    assert.equal(
+      room.receiveLifecycle(makeRoomInput("93001", "@朝雾凛 看看skydive", ["10002"], "20001"), queuePolicy),
+      "scheduled",
+    );
+    await room.whenIdle();
+    // 2. Main Mode: pure greeting ("早安") disables Thinking (deep=false) while keeping Main Mode prompt
+    assert.equal(
+      room.receiveLifecycle(makeRoomInput("93002", "@朝雾凛 早安", ["10002"], "20001"), queuePolicy),
+      "scheduled",
+    );
+    await room.whenIdle();
+
+    // 3. Non-owner /room fun on is rejected
+    assert.equal(
+      room.receiveLifecycle(makeRoomInput("93003", "/room fun on", [], "20001"), queuePolicy),
+      "rejected",
+    );
+    assert.equal(room.store.entertainmentMode(), false);
+
+    // 4. Owner /room fun on toggles persistence cleanly
+    assert.equal(
+      room.receiveLifecycle(makeRoomInput("93004", "/room fun on", [], "10001"), queuePolicy),
+      "control",
+    );
+    assert.equal(room.store.entertainmentMode(), true);
+    assert.equal(
+      room.receiveLifecycle(makeRoomInput("93005", "@朝雾凛 看看skydive", ["10002"], "20001"), queuePolicy),
+      "scheduled",
+    );
+    await room.whenIdle();
+
+    // 5. Owner /room fun off switches back to Main Mode
+    assert.equal(
+      room.receiveLifecycle(makeRoomInput("93006", "/room fun off", [], "10001"), queuePolicy),
+      "control",
+    );
+    assert.equal(room.store.entertainmentMode(), false);
+
+    assert.equal(generatedCalls.length, 3);
+    assert.equal(generatedCalls[0]!.deep, true);
+    assert.equal(generatedCalls[0]!.entertainmentMode, false);
+    assert.equal(generatedCalls[0]!.hasWeb, true);
+    assert.equal(generatedCalls[0]!.systemPrompt.includes("强二次元吐槽人设文本"), false);
+
+    assert.equal(generatedCalls[1]!.deep, false);
+    assert.equal(generatedCalls[1]!.entertainmentMode, false);
+    assert.equal(generatedCalls[1]!.systemPrompt, generatedCalls[0]!.systemPrompt);
+
+    assert.equal(generatedCalls[2]!.deep, false, "entertainmentMode disables Thinking");
+    assert.equal(generatedCalls[2]!.entertainmentMode, true);
+    assert.equal(generatedCalls[2]!.hasWeb, true, "entertainmentMode still offers web_search on named queries");
+    assert.ok(generatedCalls[2]!.systemPrompt.includes("强二次元吐槽人设文本"));
+    assert.ok(generatedCalls[2]!.systemPrompt.includes("## 当前群娱乐模式（已开启）"));
+  } finally {
+    await room.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("startRoomQq /room fun on|off and /room status acknowledge current dialogue style", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qq-server-fun-"));
+  const sent: string[] = [];
+
+  const bridge = await startRoomQq({
+    room: checkRoomConfig(makeRoomConfig()),
+    dataDir: dir,
+    port: 0,
+    apiTimeoutMs: 500,
+    execution: "worker",
+    workerQueue: { capacity: 20, memberLimit: 20, memberWindowMs: 1000, ttlMs: 10000 },
+    closePolicy: { observationCapacity: 32, perAccountCapacity: 16, drainMs: 200, releaseMs: 200, writeWaitMs: 50 },
+    accounts: [
+      { accountKey: "account-a", token: "token-alpha-0123456789", personaFile: join(dir, "a.md") },
+      { accountKey: "account-b", token: "token-bravo-0123456789", personaFile: join(dir, "b.md") },
+    ],
+  }, {
+    persona: c => `# ${c.name}\n测试公开人设`,
+    permitsText: () => true,
+    permitsPrompt: () => true,
+    lifecycleModel: { generate: async () => ({ kind: "reply", segments: ["ok"] }) },
+  }, () => {}, undefined, { listenHost: "127.0.0.1" });
+
+  const wsA = new WebSocket(`${bridge.url}/room/account-a`, {
+    headers: { authorization: "Bearer token-alpha-0123456789", "x-self-id": "10002", "x-client-role": "Universal" },
+  });
+  const wsB = new WebSocket(`${bridge.url}/room/account-b`, {
+    headers: { authorization: "Bearer token-bravo-0123456789", "x-self-id": "10003", "x-client-role": "Universal" },
+  });
+
+  const handleWs = (ws: WebSocket) => {
+    ws.on("message", raw => {
+      const frame = JSON.parse(String(raw)) as { action?: string; params?: { message?: Array<{ data?: { text?: string } }> }; echo?: string };
+      if (frame.action === "send_group_msg") {
+        sent.push(frame.params?.message?.[0]?.data?.text ?? "");
+      }
+      if (frame.echo) {
+        ws.send(JSON.stringify({ status: "ok", retcode: 0, data: 88001, echo: frame.echo }));
+      }
+    });
+  };
+  handleWs(wsA);
+  handleWs(wsB);
+
+  try {
+    await Promise.all([
+      new Promise<void>(resolve => wsA.once("open", resolve)),
+      new Promise<void>(resolve => wsB.once("open", resolve)),
+    ]);
+
+    const readyDeadline = Date.now() + 4000;
+    while (bridge.status().worker?.phase !== "ready" && Date.now() < readyDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(bridge.status().worker?.phase, "ready");
+
+    const sendAndWait = async (id: string, text: string, expectedCount: number) => {
+      wsA.send(JSON.stringify({
+        post_type: "message",
+        message_type: "group",
+        group_id: 10000,
+        user_id: 10001,
+        self_id: 10002,
+        message_id: Number(id),
+        message: [{ type: "text", data: { text } }],
+      }));
+      const deadline = Date.now() + 3000;
+      while (sent.length < expectedCount && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.equal(sent.length, expectedCount);
+    };
+
+    // Wait >1000ms between control commands because qq-server acknowledge() enforces a 1s control ACK throttle.
+    await sendAndWait("101", "/room status", 1);
+    await new Promise(resolve => setTimeout(resolve, 1050));
+    await sendAndWait("102", "/room fun on", 2);
+    await new Promise(resolve => setTimeout(resolve, 1050));
+    await sendAndWait("103", "/room fun", 3);
+    await new Promise(resolve => setTimeout(resolve, 1050));
+    await sendAndWait("104", "/room fun off", 4);
+
+    assert.equal(sent.length, 4);
+    assert.ok(sent[0]!.includes("风格 主模式"));
+    assert.ok(sent[1]!.includes("已开启当前群娱乐模式"));
+    assert.ok(sent[2]!.includes("娱乐模式"));
+    assert.ok(sent[3]!.includes("切回主模式"));
+  } finally {
+    wsA.close();
+    wsB.close();
+    await bridge.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

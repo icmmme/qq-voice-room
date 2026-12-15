@@ -598,6 +598,8 @@ export async function startRoomQq(settings: RoomQqSettings,
         const memoryFeedback = room.consumeMemoryControlFeedback(input);
         const memoryCmd = parseMemoryCommand(trimmed, { permitsText: deps.permitsText });
         const lifecycle = room.store.lifecycleControlState();
+        const funEnabled = room.store.entertainmentMode();
+        const funCmd = /^\/room\s+fun(?:\s+(on|off))?$/i.exec(trimmed);
         let text: string;
         if (memoryFeedback !== undefined) {
           text = memoryFeedback;
@@ -605,11 +607,22 @@ export async function startRoomQq(settings: RoomQqSettings,
           text = memoryStore
             ? formatMemorySummary(memoryStore.list(), { permitsText: deps.permitsText })
             : "长期记忆未启用。";
+        } else if (funCmd) {
+          if (!funCmd[1]) {
+            text = funEnabled
+              ? "当前对话风格：娱乐模式（强人设，发 /room fun off 切回主模式）"
+              : "当前对话风格：主模式（极简同侪风，发 /room fun on 开启娱乐模式）";
+          } else if (funCmd[1].toLowerCase() === "on") {
+            text = "已开启当前群娱乐模式（强人设，默认关闭深度思考）。";
+          } else {
+            text = "已关闭娱乐模式，切回主模式（极简同侪风）。";
+          }
         } else if (/^\/room\s+status$/.test(trimmed)) {
           const st = workerStatus();
+          const styleLabel = funEnabled ? "娱乐模式" : "主模式";
           text = st
-            ? `房间状态：模式 ${lifecycle.mode}｜投递 ${st.effectiveDeliveryMode}｜在线 ${st.connectedAccountCount}/${config.characters.length}｜${st.textCanProgress ? "文字正常" : "文字未就绪"}｜${st.audioBlockReason ? `语音受阻(${st.audioBlockReason})` : "语音正常"}${st.faultReason ? `｜故障(${st.faultReason})` : ""}`
-            : `房间模式：${lifecycle.mode}`;
+            ? `房间状态：模式 ${lifecycle.mode}｜风格 ${styleLabel}｜投递 ${st.effectiveDeliveryMode}｜在线 ${st.connectedAccountCount}/${config.characters.length}｜${st.textCanProgress ? "文字正常" : "文字未就绪"}｜${st.audioBlockReason ? `语音受阻(${st.audioBlockReason})` : "语音正常"}${st.faultReason ? `｜故障(${st.faultReason})` : ""}`
+            : `房间模式：${lifecycle.mode}｜风格 ${styleLabel}`;
         } else if (/^\/room\s+stop$/.test(trimmed)) {
           text = "已停止当前回复队列。";
         } else if (/^\/room\s+mode$/.test(trimmed)) {

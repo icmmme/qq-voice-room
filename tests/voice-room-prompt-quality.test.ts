@@ -95,12 +95,15 @@ test("prepareNaturalRoomPrompt stabilizes systemPrompt for caching and renders n
     hasFetchTool: true,
   });
 
-  // Dynamic memory and image lines were moved out of systemPrompt so systemPrompt stays byte-identical!
+  // Dynamic memory, persona (in Main Mode), and image lines stay out of systemPrompt so KV prefix cache is byte-identical!
   assert.equal(p1.systemPrompt, p2.systemPrompt);
   assert.equal(p1.systemPrompt.includes("只返回 JSON"), false);
   assert.equal(p1.systemPrompt.includes("每周五开黑"), false);
   assert.equal(p1.systemPrompt.includes("图片说明"), false);
-  assert.ok(p1.systemPrompt.includes("【输出格式】"));
+  assert.equal(p1.systemPrompt.includes("性格随和但说话直率。"), false);
+  assert.ok(p1.systemPrompt.includes("硬规则（违反即事故）："));
+  assert.ok(p1.systemPrompt.includes("- web_search："));
+  assert.ok(p1.systemPrompt.includes("- web_fetch："));
 
   // Natural userMessage carries clean Chinese blocks with zero raw JSON envelope fields.
   assert.ok(p1.userMessage.includes("【当前时间】2026-12-04 20:00"));
@@ -218,7 +221,7 @@ test("roomLifecycleGenerator sends natural prompt without json_object, applies 2
     baseUrl: `http://127.0.0.1:${address.port}/v1`,
     modelId: "mock-model",
     apiKey: "mock-key",
-    contextWindow: 4600,
+    contextWindow: 6400,
     maxTokens: 1024,
     requestTimeoutMs: 5000,
   };
@@ -524,7 +527,7 @@ test("roomLifecycleGenerator executes history_search tool calls with dedup, comp
     baseUrl: `http://127.0.0.1:${port}/v1`,
     modelId: "mock-model",
     apiKey: "mock-key",
-    contextWindow: 4600,
+    contextWindow: 6400,
     maxTokens: 1024,
     requestTimeoutMs: 5000,
   };

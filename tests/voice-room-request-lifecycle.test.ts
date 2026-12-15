@@ -470,14 +470,16 @@ test("real public policy blocks synthetic secrets, identities and private paths 
   assert.equal(h.room.store.counts().model, 0);
 });
 
-test("explicit mention skip becomes one honest fallback and invalid zero-or-three segments fail closed", async t => {
+test("explicit mention skip becomes one honest fallback and invalid segment counts fail closed", async t => {
   let call = 0;
   const h = await lifecycleHarness(t, {
     model: {
       generate: async () => {
         call++;
         if (call === 1) return { kind: "skip" };
-        return { kind: "reply", segments: call === 2 ? [] : ["1", "2", "3"] } as RoomLifecycleAnswer;
+        if (call === 2) return { kind: "reply", segments: [] } as RoomLifecycleAnswer;
+        if (call === 3) return { kind: "reply", segments: Array.from({ length: 13 }, (_, i) => String(i + 1)) } as RoomLifecycleAnswer;
+        return { kind: "reply", segments: ["1", "2", "3"] } as RoomLifecycleAnswer;
       },
     },
   });
@@ -498,9 +500,16 @@ test("explicit mention skip becomes one honest fallback and invalid zero-or-thre
 
   assert.equal(h.receive("53", "again", ["10002"]), "scheduled");
   await h.room.whenIdle();
-  const invalidThree = h.room.store.lifecycleRequests()[2]!;
-  assert.equal(invalidThree.status, "failed");
-  assert.equal(h.room.store.lifecycleTurns(invalidThree.requestId)[0]!.reason, "lifecycle_answer_invalid");
+  const invalidMainOverCap = h.room.store.lifecycleRequests()[2]!;
+  assert.equal(invalidMainOverCap.status, "failed");
+  assert.equal(h.room.store.lifecycleTurns(invalidMainOverCap.requestId)[0]!.reason, "lifecycle_answer_invalid");
+
+  assert.equal(h.receive("54", "/room fun on"), "control");
+  assert.equal(h.receive("55", "again", ["10002"]), "scheduled");
+  await h.room.whenIdle();
+  const invalidFunThree = h.room.store.lifecycleRequests()[3]!;
+  assert.equal(invalidFunThree.status, "failed");
+  assert.equal(h.room.store.lifecycleTurns(invalidFunThree.requestId)[0]!.reason, "lifecycle_answer_invalid");
   assert.equal(h.dispatches.length, 1);
 });
 
@@ -2615,7 +2624,8 @@ test("pause fences an in-flight lifecycle generation and resume advances it", as
   now = base + 60000;
   await h.room.ambientOpportunityForTest(anchor.id, QUEUE);
   await waitFor(() => h.prompts.length === 1, "in-flight lifecycle generation");
-  assert.equal(h.prompts[0]!.systemPrompt.includes("你正在公开群聊中扮演"), true);
+  assert.equal(h.prompts[0]!.systemPrompt.includes("当前角色："), true);
+  assert.equal(h.prompts[0]!.systemPrompt.includes("## 角色人设"), true);
   assert.equal(h.prompts[0]!.systemPrompt.includes("\uFFFD"), false);
 
   const requestId = h.room.store.lifecycleRequests()[0]!.requestId;
@@ -5984,7 +5994,7 @@ test("roomLifecycleGenerator runs multi-round web_search + web_fetch, handles se
   assert.ok(String(errToolMsg?.content).includes('"status":"provider_error"'));
 
   // 3. Duplicate tool call guard + tool-result context-budget compaction
-  const tightModelCfg: ModelConfig = { ...modelCfg, contextWindow: 8500, maxTokens: 4096 };
+  const tightModelCfg: ModelConfig = { ...modelCfg, contextWindow: 10500, maxTokens: 4096 };
   const generateTight = roomLifecycleGenerator(tightModelCfg, dataDir);
   let fetchCalls = 0;
   const bloatedWeb = {
@@ -6585,12 +6595,13 @@ test("VoiceRoom lifecycle handles pure image+@bot with vision off and vision on 
 
 test("direct @ requests receive web tools autonomously without relying on keyword regexes", async () => {
   const { createRoomWebToolkit } = await import("../src/voice-room/web.js");
+  const { prepareNaturalRoomPrompt } = await import("../src/voice-room/prompt-render.js");
   const web = createRoomWebToolkit({
     exaApiKey: "exa-test-key",
     fetchImpl: (async () => new Response(JSON.stringify({ results: [] }), { status: 200 })) as typeof fetch,
   });
   let capturedWebCount = 0;
-  let capturedPromptSystem = "";
+  let capturedPrompt: Parameters<typeof prepareNaturalRoomPrompt>[0] | undefined;
   const root = mkdtempSync(join(tmpdir(), "qq-room-autosearch-"));
   const checkedConfig = checkRoomConfig(roomConfig({ deliveryMode: "text" }));
   const deps: RoomDependencies = {
@@ -6607,7 +6618,7 @@ test("direct @ requests receive web tools autonomously without relying on keywor
     web,
     model: {
       generate: async (prompt, _signal, _maxChars, options) => {
-        capturedPromptSystem = prompt.systemPrompt;
+        capturedPrompt = prompt;
         if (options?.web) capturedWebCount += 1;
         return { kind: "reply", segments: ["查了一下，t3code 最近主要围绕模型配额和工具流改进在更新。"] };
       },
@@ -6631,8 +6642,16 @@ test("direct @ requests receive web tools autonomously without relying on keywor
     assert.equal(room.receiveLifecycle(roomInput("99301", "t3code 啥情况", ["10002"]), QUEUE), "scheduled");
     await room.whenIdle();
     assert.equal(capturedWebCount, 1);
-    assert.ok(!capturedPromptSystem.includes("本请求完全离线且 tools-free"));
-    assert.ok(capturedPromptSystem.includes("可自主调用 web_search"));
+    assert.ok(capturedPrompt);
+    const natural = prepareNaturalRoomPrompt(capturedPrompt, {
+      deep: true,
+      maxSegments: 12,
+      maxChars: 4000,
+      hasSearchTools: true,
+      hasFetchTool: true,
+    });
+    assert.ok(!natural.systemPrompt.includes("本轮无可用工具（离线模式）"));
+    assert.ok(natural.systemPrompt.includes("- web_search："));
     assert.equal(dispatches.length, 1);
   } finally {
     await room.close();

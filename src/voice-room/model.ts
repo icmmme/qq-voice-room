@@ -62,6 +62,7 @@ export interface RoomHistorySearchToolkit {
 export interface RoomLifecycleGenerateOptions {
   readonly maxSegments?: number;
   readonly deep?: boolean;
+  readonly entertainmentMode?: boolean;
   readonly web?: RoomWebToolkit;
   readonly historySearch?: RoomHistorySearchToolkit;
   readonly projectInfo?: RoomProjectInfoToolkit;
@@ -976,21 +977,23 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
 
   return async (prompt, signal, maxChars, options = {}) => {
     if (!Number.isSafeInteger(maxChars) || maxChars < 1) throw new Error("room-lifecycle-model-request-invalid");
-    const deep = Boolean(options.deep);
+    const entertainmentMode = Boolean(options.entertainmentMode);
+    const deep = Boolean(options.deep) && !entertainmentMode;
     const images = options.images ?? [];
     const hasImages = images.length > 0;
     const visionEnabled = hasImages && hasVisionModel(config);
     const useDedicatedVision = visionEnabled && Boolean(config.visionModelId);
     const activeProvider = useDedicatedVision ? "room-vision-provider" : "room-provider";
     const activeModelId = useDedicatedVision ? config.visionModelId! : config.modelId;
-    const maxSegments = options.maxSegments ?? (deep ? ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS : 2);
+    const maxSegments = options.maxSegments ?? (entertainmentMode ? 2 : ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS);
     const web = options.web;
     const historySearch = options.historySearch;
     const projectInfo = options.projectInfo;
     const tools: Tool[] = buildRoomTools(web, historySearch, projectInfo);
     const allowStructuredSearchReserve = !deep && Boolean(web?.hasSearch);
-    const targetMaxTokens = deep
-      ? Math.max(1, Math.min(Math.max(config.maxTokens, 4096), ROOM_LIFECYCLE_DEEP_MAX_TOKENS))
+    const deepFloor = config.contextWindow >= 12_288 ? 4096 : config.maxTokens;
+    const targetMaxTokens = (!entertainmentMode && (deep || Boolean(web?.hasSearch)))
+      ? Math.max(1, Math.min(Math.max(config.maxTokens, deepFloor), ROOM_LIFECYCLE_DEEP_MAX_TOKENS))
       : allowStructuredSearchReserve
         ? Math.max(1, Math.min(config.maxTokens, 4096))
         : Math.max(1, Math.min(config.maxTokens, ROOM_LIFECYCLE_MAX_TOKENS));
@@ -1014,6 +1017,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
       hasFetchTool,
       hasHistorySearch,
       hasProjectInfo,
+      entertainmentMode,
       ...(visionUnconfiguredNote ? { extraImageNote: visionUnconfiguredNote } : {}),
     });
     let currentSystemPrompt = prepared.systemPrompt;
@@ -1047,6 +1051,8 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           hasSearchTools,
           hasFetchTool,
           hasHistorySearch,
+          hasProjectInfo,
+          entertainmentMode,
           extraImageNote: "用户本次附带了图片，但图片加载失败；请坦诚告知当前无法查看图片，绝不猜测图片内容，并继续回答文字问题（如有）。",
         });
         currentSystemPrompt = fallbackPrepared.systemPrompt;

@@ -270,7 +270,7 @@ test("VoiceRoom injects runtime overview into systemPrompt and passes projectInf
     assert.ok(turn.systemPrompt.indexOf("## 运行态概览") < turn.systemPrompt.indexOf("## 长期记忆（跨天事实与偏好）"));
     assert.ok(turn.naturalSystem.includes("## 运行态概览"));
     assert.ok(turn.naturalSystem.includes("20261207-164000-live01"));
-    assert.ok(turn.naturalSystem.includes("【项目自知】"));
+    assert.ok(turn.naturalSystem.includes("- project_info："));
   } finally {
     await room.close();
     rmSync(dir, { recursive: true, force: true });

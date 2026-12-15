@@ -1609,6 +1609,17 @@ export class RoomStore {
       return this.controlState();
     });
   }
+  entertainmentMode(): boolean {
+    const row = this.db.prepare("SELECT value FROM room_meta WHERE key='entertainment_mode'").get() as { value?: unknown } | undefined;
+    return row?.value === "1";
+  }
+  setEntertainmentMode(enabled: boolean): boolean {
+    if (typeof enabled !== "boolean") throw new Error("room-entertainment-mode-invalid");
+    this.db.prepare(
+      "INSERT INTO room_meta(key,value) VALUES ('entertainment_mode',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+    ).run(enabled ? "1" : "0");
+    return enabled;
+  }
   lifecycleControlState(): LifecycleControlState {
     const s = this.state();
     if (s.lifecycle_mode !== "mention_only" && s.lifecycle_mode !== "ambient") throw new Error("room-lifecycle-mode-invalid");
