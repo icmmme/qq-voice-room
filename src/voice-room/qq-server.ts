@@ -334,11 +334,22 @@ export async function startRoomQq(settings: RoomQqSettings,
   function workerStatus(): RoomQqWorkerStatus | undefined {
     if (!workerModes) return;
     const { audioFenceReason, ...runtime } = room.lifecycleStatus();
-    const audioCapable = workerModes.effectiveDeliveryMode === "both";
+    const liveDelivery = room.store.deliveryMode();
+    const effectiveDeliveryMode: "text" | "both" = liveDelivery === "both" && workerTts ? "both" : "text";
+    const audioCapable = effectiveDeliveryMode === "both";
     const audioBlockReason = audioFenceReason ?? (!audioCapable
-      ? workerTts || workerModes.configuredDeliveryMode === "text" ? "text_mode" : "tts_unavailable"
+      ? workerTts || workerModes.configuredDeliveryMode === "text"
+        ? "text_mode"
+        : "tts_unavailable"
       : !runtime.ingressReady ? "worker_not_ready" : null);
-    return { ...runtime, ...workerModes, connectedAccountCount: peers.size, audioCapable, audioBlockReason };
+    return {
+      ...runtime,
+      configuredDeliveryMode: workerModes.configuredDeliveryMode,
+      effectiveDeliveryMode,
+      connectedAccountCount: peers.size,
+      audioCapable,
+      audioBlockReason,
+    };
   }
   let lastWorkerStatus: string | undefined;
   function publishWorkerStatus() {

@@ -216,7 +216,11 @@ export class VoiceRoom {
     }
   }
   private applyOwnerControlIntent(
-    intent: OwnerControlIntent | { readonly kind: "fun_query" } | { readonly kind: "mode_query" },
+    intent:
+      | OwnerControlIntent
+      | { readonly kind: "fun_query" }
+      | { readonly kind: "mode_query" }
+      | { readonly kind: "delivery_query" },
     input: RoomInput,
     token: string,
   ): RoomReceipt {
@@ -228,6 +232,30 @@ export class VoiceRoom {
         intent.enabled
           ? "已开启当前群娱乐模式（强人设，默认关闭深度思考）。"
           : "已关闭娱乐模式，切回主模式（极简同侪风）。",
+      );
+      return "control";
+    }
+    if (intent.kind === "delivery") {
+      if (intent.deliveryMode === "both" && this.deps.voiceAvailable === false) {
+        this.setControlFeedback(eventKey, "当前未配置语音合成（Fish TTS），无法开启语音回复，保持纯文字模式。");
+        return "control";
+      }
+      this.store.setDeliveryMode(intent.deliveryMode);
+      this.setControlFeedback(
+        eventKey,
+        intent.deliveryMode === "text"
+          ? "已切换为纯文字模式（关闭语音回复，发 /room delivery both 或「开启语音」恢复）。"
+          : "已切换为文字+语音模式（短回复附带语音，发 /room delivery text 或「只发文字」切回纯文字）。",
+      );
+      return "control";
+    }
+    if (intent.kind === "delivery_query") {
+      const currentDelivery = this.store.deliveryMode() === "both" ? "both" : "text";
+      this.setControlFeedback(
+        eventKey,
+        currentDelivery === "both"
+          ? "当前投递模式：文字+语音（both，发 /room delivery text 切为纯文字）"
+          : "当前投递模式：纯文字（text，发 /room delivery both 开启语音）",
       );
       return "control";
     }
@@ -523,6 +551,20 @@ export class VoiceRoom {
         return funCmd[1]
           ? this.applyOwnerControlIntent({ kind: "fun", enabled: funCmd[1].toLowerCase() === "on" }, input, token)
           : this.applyOwnerControlIntent({ kind: "fun_query" }, input, token);
+      }
+      const deliveryCmd = /^\/room\s+delivery(?:\s+(text|both))?$/i.exec(text);
+      if (deliveryCmd) {
+        return deliveryCmd[1]
+          ? this.applyOwnerControlIntent({ kind: "delivery", deliveryMode: deliveryCmd[1].toLowerCase() as "text" | "both" }, input, token)
+          : this.applyOwnerControlIntent({ kind: "delivery_query" }, input, token);
+      }
+      if (/^\/room\s+text$/i.test(text)) {
+        return this.applyOwnerControlIntent({ kind: "delivery", deliveryMode: "text" }, input, token);
+      }
+      const voiceCmd = /^\/room\s+voice(?:\s+(on|off))?$/i.exec(text);
+      if (voiceCmd) {
+        const enabled = voiceCmd[1] ? voiceCmd[1].toLowerCase() === "on" : true;
+        return this.applyOwnerControlIntent({ kind: "delivery", deliveryMode: enabled ? "both" : "text" }, input, token);
       }
       if (/^\/room\s+stop$/.test(text)) {
         return this.applyOwnerControlIntent({ kind: "stop" }, input, token);

@@ -1,6 +1,7 @@
 export type OwnerControlIntent =
   | { readonly kind: "fun"; readonly enabled: boolean }
   | { readonly kind: "mode"; readonly mode: "ambient" | "mention_only" }
+  | { readonly kind: "delivery"; readonly deliveryMode: "text" | "both" }
   | { readonly kind: "status" }
   | { readonly kind: "stop" };
 
@@ -32,6 +33,17 @@ const MENTION_ONLY_RE = new RegExp(
   `^${PREFIX}(?:切回|切到|切换[回到]?|改为|恢复为?)${BRIDGE}(?:仅艾特|只艾特回复?|只在艾特时回复|mention_only)${END_CMD}`,
   "i",
 );
+const DELIVERY_TEXT_RE = new RegExp(
+  `^${PREFIX}(?:`
+  + `(?:关闭|关掉|停止|取消|别发|不要发)${BRIDGE}(?:语音回复|语音模式|语音|配音|tts)`
+  + `|(?:切回|切到|切换[回到]?|改为|换成|换到|进入|恢复为?|只要|只用|只发|仅发)${BRIDGE}(?:纯文字模式?|文字模式|文字回复|只发文字|纯文本模式?|文字|文本|text)`
+  + `)${END_CMD}`,
+  "i",
+);
+const DELIVERY_BOTH_RE = new RegExp(
+  `^${PREFIX}(?:开启|打开|恢复为?|切回|切到|切换[回到]?|改为|换成|换到|进入|允许)${BRIDGE}(?:语音回复|语音模式|语音|文字[+和与加]语音(?:模式)?|配音|tts|both)${END_CMD}`,
+  "i",
+);
 const STATUS_RE = new RegExp(
   `^${PREFIX}(?:查看|看看|当前|现在)(?:一下)?(?:当前|现在|房间)?(?:是什么)?(?:的)?(?:模式|房间状态|状态)${END_STATUS}`,
 );
@@ -57,6 +69,8 @@ export function parseOwnerControlIntent(rawText: string): OwnerControlIntent | n
   if (FUN_OFF_RE.test(cleaned) || BACK_TO_MAIN_RE.test(cleaned)) return { kind: "fun", enabled: false };
   if (AMBIENT_ON_RE.test(cleaned)) return { kind: "mode", mode: "ambient" };
   if (AMBIENT_OFF_RE.test(cleaned) || MENTION_ONLY_RE.test(cleaned)) return { kind: "mode", mode: "mention_only" };
+  if (DELIVERY_TEXT_RE.test(cleaned)) return { kind: "delivery", deliveryMode: "text" };
+  if (DELIVERY_BOTH_RE.test(cleaned)) return { kind: "delivery", deliveryMode: "both" };
   if (STATUS_RE.test(cleaned)) return { kind: "status" };
   if (STOP_RE.test(cleaned)) return { kind: "stop" };
   return null;

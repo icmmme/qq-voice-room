@@ -1,6 +1,7 @@
 # VoiceRoom 更新日志
 
 ## 2026-12-15
+- 新增群主运行时投递模式切换（`/room delivery [text|both]`、`/room text`、`/room voice [on|off]` 以及 `@bot 只发文字 / 关闭语音 / 开启语音`），可在群内直接开关纯文字模式并实时反映在 `/room status` 与运行状态中。
 - 新增可选模型主备路由（`PA_FALLBACK_BASE_URL` / `PA_FALLBACK_MODEL` / `PA_FALLBACK_API_KEY`），当主路线（如本地 Magpie 网关 `group/voice-room`）请求异常或超时返回错误时，对话生成、语音翻译与记忆蒸馏均自动无缝切换至备用模型路线（如官方 DeepSeek API）。
 - 新增群主 `@bot` 确定性自然语言模式切换（如 `@朝雾凛 切换到娱乐模式`、`切回主模式`、`开启主动插话`、`切回仅艾特`、`现在是什么模式？`、`停一下`），零 LLM 开销且自带长句/讨论/疑问防护，同时完全兼容 `/room ...` 斜杠指令并统一通过 `runtime` 与 `qq-server` 下发状态回执。
 - 上线「主模式（极简同侪风）+ 显式娱乐模式（`/room fun on|off`）」架构：主模式采用字节级稳定的统一 System Prompt 与按本轮 `offeredTools` 动态渲染的单一工具契约，工具调度轮关闭 Thinking、仅主模式非纯寒暄终轮开启 Thinking；开启 `/room fun on` 后恢复完整二次元人设与轻快吐槽风格，默认关闭 Thinking。
