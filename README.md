@@ -4,9 +4,9 @@
 
 ## 核心能力
 
-- **双角色协同与投递策略**：支持 `@` 单个或同时 `@` 两个角色按顺序回复；短聊天保持自然气泡 + 可选 Fish Audio 语音（`deliveryMode: "both"`），长篇分析与深度解读自动打包为 QQ 合并转发卡片（零语音）。
-- **自主联网与低延迟解读**：直接 `@` 请求自主配备 `web_search`（Bocha / Exa / Tavily 自动降级，5s 单源超时 + 1.5s 对冲竞速 + 4 分钟脱敏 LRU 缓存）与 `web_fetch`（GitHub REST API、FxTwitter、Jina Reader 与 HTML 回退，15 分钟脱敏 LRU 缓存，内置 SSRF 防护与预算压缩）；采用保守深研分档、工具调度轮强制关闭 Thinking（仅终轮/无工具深度轮恢复），单轮最多 3 轮工具调用。
-- **L1–L4 分层记忆与群聊看图**：L1 近期群聊窗口（带时间隔断与 7 天清理）、L2 只读本群历史检索工具 `history_search`、L3/L4 空闲后台自动蒸馏与房主可控 `room-memory.json`；默认开启主模型多模态看图（也支持独立 `PA_VISION_MODEL`），图片仅在内存流转不落盘、不写入 SQLite，支持 10 分钟内的「刚才那张图」追问。
+- **双风格模式（主模式 + 娱乐模式）与投递策略**：默认主模式采用字节级稳定的极简同侪风 System Prompt 与按本轮可用工具动态渲染的单一工具契约；通过 `/room fun on` 或房主自然语言指令可切换显式娱乐模式，恢复完整二次元人设并默认关闭 Thinking。支持 `@` 单个或同时 `@` 两个角色按顺序回复；短聊天保持自然气泡 + 可选 Fish Audio 语音（`deliveryMode: "both"`），长篇分析与深度解读自动打包为 QQ 合并转发卡片（零语音）。
+- **自主联网与低延迟解读**：直接 `@` 请求自主配备 `web_search`（Exa 优先 → Bocha → Tavily 自动降级，5s 单源超时 + 1.5s 对冲竞速 + 4 分钟脱敏 LRU 缓存）与 `web_fetch`（GitHub REST API、FxTwitter、Jina Reader 与 HTML 回退，15 分钟脱敏 LRU 缓存，内置 SSRF 防护与预算压缩）；采用保守深研分档、工具调度轮强制关闭 Thinking（仅终轮/无工具深度轮恢复），单轮最多 3 轮工具调用，并内置 DSML/工具标记泄漏单次重试防护。
+- **L1–L4 分层记忆与群聊看图**：L1 近期群聊窗口（带时间隔断、7 天清理与语音播报文本去重）、L2 只读本群历史检索工具 `history_search`、L3/L4 空闲增量后台自动蒸馏、画像优先冷启动 Prompt 组装与房主可控 `room-memory.json`；默认开启主模型多模态看图（也支持独立 `PA_VISION_MODEL`），图片仅在内存流转不落盘、不写入 SQLite，支持 10 分钟内的「刚才那张图」追问。
 - **每日跨领域技术词卡**：每天 08:00（`Asia/Shanghai`）按领域 LRU 轮换推送 2 张 1560px 浅暖白社论风长图（Satori + Resvg 子进程隔离渲染 + 原生 SVG 图解）；支持 Antigravity 定时主生成＋视觉验图并通过 loopback `/internal/digest/publish` 桥接发群（`npm run digest:agy`），服务端保留定时兜底，支持 `npm run digest:preview` 本地预览。
 - **项目自知与热更新 Skills**：`skills/<name>/SKILL.md` 及 `skills/project-meta/{overview.md,changelog.md}` 支持按修改时间热重载；内置常驻极简运行态概览与按需只读工具 `project_info`，发版时自动打包脱敏 `release-manifest.json`。
 - **双号高可用与扫码自愈**：支持 60s `get_status` 僵尸号探测与主控自动切换、双号私聊互助发登录二维码（`/room qr`）、私有网卡 `ROOM_WS_HOST` 绑定，以及独立的 `qr-portal` 移动端扫码门户（支持 PushPlus / Server酱微信推送）。
@@ -33,9 +33,10 @@ npm.cmd run demo
 
 ### 房主群内控制指令
 
-仅配置中的 `ownerId` 可触发：
+仅配置中的 `ownerId` 可触发（支持斜杠命令，或显式 `@bot` 的纯文本确定性短句零 LLM 开销切换，如 `切换到娱乐模式`、`切回主模式`、`开启主动插话`、`切回仅艾特`、`现在是什么模式？`、`停一下`；长句、讨论或反问句会自动交由正常对话处理）：
 
-- `/room status`：查看模式、投递方式、在线账号数及语音/故障状态
+- `/room status`：查看模式、风格、投递方式、在线账号数及语音/故障状态
+- `/room fun [on|off]`：查看或切换主模式（极简同侪风）与娱乐模式（强人设）
 - `/room mode mention_only|ambient`：切换仅 `@` 触发或自然参与模式
 - `/room stop`：立即中止当前排队与生成任务
 - `/room remember <内容>` / `/room forget <关键词>` / `/room memory`：管理作用域长期记忆

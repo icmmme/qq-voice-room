@@ -27,6 +27,16 @@ GitHub Actions (`Product CI`, `.github/workflows/product-ci.yml`) runs repositor
 - Keep `room.sqlite` schema v9 backwards-compatible; back up before any migration.
 - Treat platform ACKs and real QQ client playback separately; synthetic tests do not substitute for real-client verification.
 
+## Documentation Maintenance
+
+Every user-visible feature, command, mode, architecture, or behavior change MUST update the relevant docs in the same commit before pushing:
+
+- `README.md`: public capabilities, setup/env references, and owner control commands.
+- `skills/project-meta/overview.md`: runtime bot self-awareness overview when architecture, modes, or capabilities change.
+- `skills/project-meta/changelog.md`: concise entry under the current date.
+
+Follow the Truth Hierarchy & Redlines above: never write secrets, raw QQ IDs, live IPs, cached test counts, commit hashes, or personal machine paths into docs.
+
 ## Engineering Skills
 
 - [voice-room-invariants](.agents/skills/voice-room-invariants/SKILL.md): delivery ledger, audio fence, context/memory/vision privacy, schema, and test hygiene.
