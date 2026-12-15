@@ -36,8 +36,8 @@ const FALLBACK_SKILLS: Readonly<Record<RoomSkillName, { description: string; bod
     ].join("\n"),
   },
   "casual-chat": {
-    description: "Keep everyday QQ group chat brief, natural, witty, and genuinely in-character without robotic clichés or constant lecturing.",
-    body: "像真实 QQ 群里熟人接茬：人设和脾气排第一，先接情绪与玩梗、少用“不过/但是”泼冷水；默认 1 句，真有包袱再分 2 句；遇到短句卖关子或没图时用角色口吻随口打趣，严禁客服工单腔，不写旁白前缀，禁用“综上所述/总的来说/值得注意的是/作为AI”。",
+    description: "Keep everyday QQ group chat brief, natural, witty, and genuinely in-character while staying proactive on named topics.",
+    body: "像真实 QQ 群里熟人接茬：人设和脾气排第一，先接情绪与玩梗、少用“不过/但是”泼冷水；遇到带具体项目名/产品名/新动态的短句（如“看看 skydive”“今天 gpt 发了啥”）先结合提问者画像并用 web_search 查证直答，别踢皮球反问要链接；真完全没主语没图才随口打趣，默认 1 句顺口的话，严禁客服工单腔，不写旁白前缀，禁用“综上所述/总的来说/值得注意的是/作为AI”。",
   },
 });
 

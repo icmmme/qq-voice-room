@@ -5696,33 +5696,33 @@ test("isDeepRequest limits mandatory deep/thinking mode to URL and analytical re
 test("searchPublicWebDetailed supports Bocha -> Exa -> Tavily failover, outcome status, and hit hygiene", async () => {
   const { searchPublicWebDetailed, searchPublicWeb } = await import("../src/voice-room/web.js");
 
-  // 1. Bocha 500 -> Exa success + URL dedupe + whitespace normalization + empty snippet fallback
+  // 1. Exa 500 -> Tavily success + URL dedupe + whitespace normalization + empty snippet fallback
   const callOrder1: string[] = [];
-  const fetchBochaFailExaOk = (async (input: string | URL | Request) => {
+  const fetchExaFailTavilyOk = (async (input: string | URL | Request) => {
     const url = String(input);
     callOrder1.push(url);
-    if (url.includes("bochaai.com")) {
+    if (url.includes("exa.ai")) {
       return new Response("upstream error", { status: 500 });
     }
-    if (url.includes("exa.ai")) {
+    if (url.includes("tavily.com")) {
       return new Response(JSON.stringify({
         results: [
           {
             title: "  Node.js   v24\nRelease  ",
             url: "https://nodejs.org/en/blog/v24",
-            text: "  V8\tupgrade   and\npermission model  ",
-            publishedDate: "  2026-05-06T00:00:00Z  ",
+            content: "  V8\tupgrade   and\npermission model  ",
+            published_date: "  2026-05-06T00:00:00Z  ",
           },
           {
             title: "Duplicate URL",
             url: "https://nodejs.org/en/blog/v24",
-            text: "Should be deduplicated",
+            content: "Should be deduplicated",
           },
           {
             title: "Title Only Entry",
             url: "https://example.org/title-only",
-            text: "   ",
-            publishedDate: "SECRET_DATE",
+            content: "   ",
+            published_date: "SECRET_DATE",
           },
         ],
       }), { status: 200 });
@@ -5735,12 +5735,12 @@ test("searchPublicWebDetailed supports Bocha -> Exa -> Tavily failover, outcome 
     bochaApiKey: "bocha-k",
     exaApiKey: "exa-k",
     tavilyApiKey: "tavily-k",
-    fetchImpl: fetchBochaFailExaOk,
+    fetchImpl: fetchExaFailTavilyOk,
     sanitizeText: sanitize,
   });
   assert.equal(res1.status, "ok");
-  assert.equal(res1.provider, "exa");
-  assert.deepEqual(callOrder1, ["https://api.bochaai.com/v1/web-search", "https://api.exa.ai/search"]);
+  assert.equal(res1.provider, "tavily");
+  assert.deepEqual(callOrder1, ["https://api.exa.ai/search", "https://api.tavily.com/search"]);
   assert.equal(res1.hits.length, 2);
   assert.equal(res1.hits[0]!.title, "Node.js v24 Release");
   assert.equal(res1.hits[0]!.snippet, "V8 upgrade and permission model");
@@ -5748,29 +5748,29 @@ test("searchPublicWebDetailed supports Bocha -> Exa -> Tavily failover, outcome 
   assert.equal(res1.hits[1]!.snippet, "Title Only Entry");
   assert.equal(res1.hits[1]!.publishedDate, undefined);
 
-  // 2. Exa 200 empty -> Tavily success
-  const fetchExaEmptyTavilyOk = (async (input: string | URL | Request) => {
+  // 2. Tavily 200 empty -> Bocha success
+  const fetchTavilyEmptyBochaOk = (async (input: string | URL | Request) => {
     const url = String(input);
-    if (url.includes("exa.ai")) return new Response(JSON.stringify({ results: [] }), { status: 200 });
-    if (url.includes("tavily.com")) {
+    if (url.includes("tavily.com")) return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    if (url.includes("bochaai.com")) {
       return new Response(JSON.stringify({
-        results: [{ title: "Tavily Hit", url: "https://tavily.example.org/doc", content: "Clean summary", published_date: "2026-11-01" }],
+        data: { webPages: { value: [{ name: "Bocha Hit", url: "https://bocha.example.org/doc", summary: "Clean summary", datePublished: "2026-11-01" }] } },
       }), { status: 200 });
     }
     return new Response("err", { status: 500 });
   }) as typeof fetch;
   const res2 = await searchPublicWebDetailed("MCP spec", {
-    exaApiKey: "exa-k",
+    bochaApiKey: "bocha-k",
     tavilyApiKey: "tavily-k",
-    fetchImpl: fetchExaEmptyTavilyOk,
+    fetchImpl: fetchTavilyEmptyBochaOk,
   });
   assert.equal(res2.status, "ok");
-  assert.equal(res2.provider, "tavily");
-  assert.equal(res2.hits[0]!.title, "Tavily Hit");
-  const legacyHits = await searchPublicWeb("MCP spec", { exaApiKey: "exa-k", tavilyApiKey: "tavily-k", fetchImpl: fetchExaEmptyTavilyOk });
+  assert.equal(res2.provider, "bocha");
+  assert.equal(res2.hits[0]!.title, "Bocha Hit");
+  const legacyHits = await searchPublicWeb("MCP spec", { bochaApiKey: "bocha-k", tavilyApiKey: "tavily-k", fetchImpl: fetchTavilyEmptyBochaOk });
   assert.equal(legacyHits.length, 1);
 
-  // 2b. preferGlobal reorders Exa -> Tavily -> Bocha (still failing over cleanly)
+  // 2b. Default and preferGlobal both try Exa -> Tavily -> Bocha first
   const callOrderGlobal: string[] = [];
   const fetchGlobalOrder = (async (input: string | URL | Request) => {
     const url = String(input);
@@ -5787,7 +5787,7 @@ test("searchPublicWebDetailed supports Bocha -> Exa -> Tavily failover, outcome 
     exaApiKey: "exa-k",
     tavilyApiKey: "tavily-k",
     fetchImpl: fetchGlobalOrder,
-  }, undefined, { preferGlobal: true });
+  });
   assert.equal(globalRes.status, "ok");
   assert.equal(globalRes.provider, "exa");
   assert.deepEqual(callOrderGlobal, ["https://api.exa.ai/search"]);

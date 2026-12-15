@@ -175,28 +175,28 @@ test("roomLifecycleGenerator disables thinking on tool-scheduling rounds and res
 });
 
 test("searchPublicWebDetailed races hedged secondary provider after delay, aborts slow loser, and skips hedge on fast hits", async () => {
-  // 1. Slow bocha triggers hedge -> fast exa wins and aborts bocha
-  let bochaAborted = false;
-  let exaCalls = 0;
-  const fetchSlowBochaFastExa = (async (input: string | URL | Request, init?: RequestInit) => {
+  // 1. Slow exa triggers hedge -> fast tavily wins and aborts exa
+  let exaAborted = false;
+  let tavilyCalls = 0;
+  const fetchSlowExaFastTavily = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    if (url.includes("bochaai.com")) {
+    if (url.includes("exa.ai")) {
       return new Promise<Response>((resolve, reject) => {
         const timer = setTimeout(() => {
           resolve(new Response(JSON.stringify({
-            data: { webPages: { value: [{ name: "Slow Bocha", url: "https://bocha.example.com/1", snippet: "slow" }] } },
+            results: [{ title: "Slow Exa", url: "https://exa.example.com/1", text: "slow" }],
           }), { status: 200 }));
         }, 250);
         init?.signal?.addEventListener("abort", () => {
-          bochaAborted = true;
+          exaAborted = true;
           clearTimeout(timer);
           reject(new Error("aborted"));
         }, { once: true });
       });
     }
-    exaCalls += 1;
+    tavilyCalls += 1;
     return new Response(JSON.stringify({
-      results: [{ title: "Fast Exa", url: "https://exa.example.com/1", text: "fast hedged result" }],
+      results: [{ title: "Fast Tavily", url: "https://tavily.example.com/1", content: "fast hedged result" }],
     }), { status: 200 });
   }) as typeof fetch;
 
@@ -206,21 +206,21 @@ test("searchPublicWebDetailed races hedged secondary provider after delay, abort
     tavilyApiKey: "t",
     hedgeDelayMs: 25,
     searchTimeoutMs: 600,
-    fetchImpl: fetchSlowBochaFastExa,
+    fetchImpl: fetchSlowExaFastTavily,
   });
   assert.equal(hedgedRes.status, "ok");
-  assert.equal(hedgedRes.provider, "exa");
-  assert.equal(hedgedRes.hits[0]!.title, "Fast Exa");
-  assert.equal(exaCalls, 1);
-  assert.equal(bochaAborted, true, "slow bocha request must be aborted once hedged exa wins");
+  assert.equal(hedgedRes.provider, "tavily");
+  assert.equal(hedgedRes.hits[0]!.title, "Fast Tavily");
+  assert.equal(tavilyCalls, 1);
+  assert.equal(exaAborted, true, "slow exa request must be aborted once hedged tavily wins");
 
-  // 2. Fast bocha resolves before hedge delay -> exa is never invoked
+  // 2. Fast exa resolves before hedge delay -> tavily is never invoked
   let secondCalled = false;
-  const fetchFastBocha = (async (input: string | URL | Request) => {
+  const fetchFastExa = (async (input: string | URL | Request) => {
     const url = String(input);
-    if (url.includes("bochaai.com")) {
+    if (url.includes("exa.ai")) {
       return new Response(JSON.stringify({
-        data: { webPages: { value: [{ name: "Instant Bocha", url: "https://bocha.example.com/fast", snippet: "fast" }] } },
+        results: [{ title: "Instant Exa", url: "https://exa.example.com/fast", text: "fast" }],
       }), { status: 200 });
     }
     secondCalled = true;
@@ -228,29 +228,29 @@ test("searchPublicWebDetailed races hedged secondary provider after delay, abort
   }) as typeof fetch;
 
   const fastRes = await searchPublicWebDetailed("fast query", {
-    bochaApiKey: "b",
     exaApiKey: "e",
+    tavilyApiKey: "t",
     hedgeDelayMs: 60,
     searchTimeoutMs: 600,
-    fetchImpl: fetchFastBocha,
+    fetchImpl: fetchFastExa,
   });
   assert.equal(fastRes.status, "ok");
-  assert.equal(fastRes.provider, "bocha");
+  assert.equal(fastRes.provider, "exa");
   assert.equal(secondCalled, false);
 
-  // 3. First two fail/timeout -> falls back sequentially to third provider (tavily)
+  // 3. First two (Exa + Tavily) fail/timeout -> falls back sequentially to third provider (Bocha)
   const fetchFailoverToThird = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
-    if (url.includes("bochaai.com")) {
+    if (url.includes("exa.ai")) {
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => reject(new Error("timeout")), { once: true });
       });
     }
-    if (url.includes("exa.ai")) {
-      return new Response("exa down", { status: 502 });
+    if (url.includes("tavily.com")) {
+      return new Response("tavily down", { status: 502 });
     }
     return new Response(JSON.stringify({
-      results: [{ title: "Tavily Fallback", url: "https://tavily.example.com/3", content: "recovered" }],
+      data: { webPages: { value: [{ name: "Bocha Fallback", url: "https://bocha.example.com/3", snippet: "recovered" }] } },
     }), { status: 200 });
   }) as typeof fetch;
 
@@ -263,7 +263,7 @@ test("searchPublicWebDetailed races hedged secondary provider after delay, abort
     fetchImpl: fetchFailoverToThird,
   });
   assert.equal(thirdRes.status, "ok");
-  assert.equal(thirdRes.provider, "tavily");
+  assert.equal(thirdRes.provider, "bocha");
 });
 
 test("createRoomWebToolkit caches sanitized search and fetch results with LRU eviction and TTL expiry", async () => {

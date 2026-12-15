@@ -690,31 +690,6 @@ function normalizeSearchHits(
 function buildSearchProviders(config: RoomWebConfig): readonly SearchProviderSpec[] {
   return [
     {
-      name: "bocha",
-      apiKey: config.bochaApiKey,
-      buildRequest: (query, apiKey) => ({
-        url: "https://api.bochaai.com/v1/web-search",
-        init: {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({ query, summary: true, count: 5 }),
-        },
-      }),
-      parseHits: body => {
-        const items = (body as { data?: { webPages?: { value?: Array<Record<string, unknown>> } } } | null)
-          ?.data?.webPages?.value ?? [];
-        return items.map(item => ({
-          title: String(item.name ?? ""),
-          url: String(item.url ?? ""),
-          snippet: String(item.summary ?? item.snippet ?? ""),
-          ...(typeof item.datePublished === "string" ? { publishedDate: item.datePublished } : {}),
-        }));
-      },
-    },
-    {
       name: "exa",
       apiKey: config.exaApiKey,
       buildRequest: (query, apiKey) => ({
@@ -762,6 +737,31 @@ function buildSearchProviders(config: RoomWebConfig): readonly SearchProviderSpe
           url: String(item.url ?? ""),
           snippet: String(item.content ?? ""),
           ...(typeof item.published_date === "string" ? { publishedDate: item.published_date } : {}),
+        }));
+      },
+    },
+    {
+      name: "bocha",
+      apiKey: config.bochaApiKey,
+      buildRequest: (query, apiKey) => ({
+        url: "https://api.bochaai.com/v1/web-search",
+        init: {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({ query, summary: true, count: 5 }),
+        },
+      }),
+      parseHits: body => {
+        const items = (body as { data?: { webPages?: { value?: Array<Record<string, unknown>> } } } | null)
+          ?.data?.webPages?.value ?? [];
+        return items.map(item => ({
+          title: String(item.name ?? ""),
+          url: String(item.url ?? ""),
+          snippet: String(item.summary ?? item.snippet ?? ""),
+          ...(typeof item.datePublished === "string" ? { publishedDate: item.datePublished } : {}),
         }));
       },
     },
@@ -853,9 +853,8 @@ function querySearchProvider(
 }
 
 /**
- * Search public web across configured providers (default Bocha -> Exa -> Tavily,
- * or Exa -> Tavily -> Bocha when `options.preferGlobal` is true) with 5s timeout,
- * hedged racing at 1.5s, and sequential fallback.
+ * Search public web across configured providers (Exa -> Tavily -> Bocha)
+ * with 5s timeout, hedged racing at 1.5s, and sequential fallback.
  */
 export async function searchPublicWebDetailed(query: string, config: RoomWebConfig,
   parentSignal?: AbortSignal, options?: WebSearchOptions): Promise<WebSearchOutcome> {

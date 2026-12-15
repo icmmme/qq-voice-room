@@ -29,10 +29,14 @@ import {
 } from "./image-context.js";
 import { shouldDeliverAsForwardCard } from "./delivery-policy.js";
 import {
+  DEFAULT_PROFILE_MAX_TOKENS,
+  DEFAULT_ROOM_MEMORY_MAX_TOKENS,
   DEFAULT_SELECT_MAX_ITEMS,
   DEFAULT_SELECT_MAX_TOKENS,
+  formatMemberProfileBlock,
   formatMemoryBlock,
   formatMemorySummary,
+  formatRoomMemoryBlock,
   parseMemoryCommand,
   RoomMemoryStore,
 } from "./memory.js";
@@ -1017,28 +1021,40 @@ export class VoiceRoom {
     const skillText = loadRoomSkill(selectRoomSkill({ deep, hasWebEvidence, hasUrls }));
     const maxInputTokens = this.config.limits.contextTokens - lifecycleOutputReserve - 1024
       - ROOM_LIFECYCLE_PROTOCOL_RESERVE_TOKENS;
-    const memoryTokenBudget = maxInputTokens > 0
-      ? Math.min(DEFAULT_SELECT_MAX_TOKENS, Math.max(0, Math.floor(maxInputTokens * 0.25)))
-      : DEFAULT_SELECT_MAX_TOKENS;
-    let selectedMemories = this.memoryStore && memoryTokenBudget > 0
-      ? [...this.memoryStore.selectRelevantMemories({
+    const profileTokenBudget = maxInputTokens > 0
+      ? Math.min(DEFAULT_PROFILE_MAX_TOKENS, Math.max(0, Math.floor(maxInputTokens * 0.25)))
+      : DEFAULT_PROFILE_MAX_TOKENS;
+    const roomMemoryTokenBudget = maxInputTokens > 0
+      ? Math.min(DEFAULT_ROOM_MEMORY_MAX_TOKENS, Math.max(0, Math.floor(maxInputTokens * 0.10)))
+      : DEFAULT_ROOM_MEMORY_MAX_TOKENS;
+    const selectedMemories = this.memoryStore && profileTokenBudget > 0
+      ? this.memoryStore.selectPromptMemories({
         queryText: target.text,
         senderKey: request.senderKey,
-        maxItems: DEFAULT_SELECT_MAX_ITEMS,
-        maxTokens: memoryTokenBudget,
+        maxMemberTokens: profileTokenBudget,
+        maxRoomTokens: roomMemoryTokenBudget,
         now,
         permitsText: text => this.permits(text),
-      })]
-      : [];
-    const buildSystemPrompt = (memoryEntries: typeof selectedMemories): string => {
-      const memoryBlock = memoryEntries.length > 0
-        ? formatMemoryBlock(memoryEntries, { permitsText: text => this.permits(text) })
+      })
+      : { memberProfile: [], roomContext: [] };
+    let selectedRoomMemories = [...selectedMemories.roomContext];
+    let selectedMemberMemories = [...selectedMemories.memberProfile];
+    const buildSystemPrompt = (
+      roomEntries: typeof selectedRoomMemories,
+      memberEntries: typeof selectedMemberMemories,
+    ): string => {
+      const roomMemoryBlock = roomEntries.length > 0
+        ? formatRoomMemoryBlock(roomEntries, { permitsText: text => this.permits(text) })
         : "";
+      const memberProfileBlock = memberEntries.length > 0
+        ? formatMemberProfileBlock(memberEntries, { permitsText: text => this.permits(text) })
+        : "";
+      const memoryCombined = [roomMemoryBlock, memberProfileBlock].filter(Boolean).join("\n\n");
+      const memorySection = memoryCombined ? `\n\n## 长期记忆（跨天事实与偏好）\n${memoryCombined}` : "";
       const rawProjectSummary = this.lifecycleWorker?.projectInfo?.compactSummary().trim() ?? "";
       const projectSummarySection = rawProjectSummary && this.permits(rawProjectSummary)
         ? `\n\n## 运行态概览\n${rawProjectSummary}`
         : "";
-      const memorySection = memoryBlock ? `\n\n## 长期记忆（跨天事实与偏好）\n${memoryBlock}` : "";
       if (deep) {
         return `你正在公开 QQ 群中扮演当前指定的一位虚构角色，始终以该角色自己的脾气、口吻和视角自然接话或拆解问题。
 当前角色：${character.name}
@@ -1056,7 +1072,7 @@ ${skillText}
 5. 只返回 JSON：{"kind":"reply","segments":["第一段",...]}。${imageInstruction}`;
       }
       const nonDeepToolLine = hasSearchTools
-        ? "日常闲聊与已知常识请直接自然简短回复，不要无故联网；若遇到你不确定的外部事实、新项目、近况或群友让你查的内容，可自主调用 web_search（必要时用 web_fetch 读原文）核实后如实回答。"
+        ? "纯日常寒暄与已知常识直接自然简短回复，不要无故联网；遇到时效动态、新产品/新项目、版本号或你不确定的专有名词，把「不确定」当成搜索信号，先结合提问者画像与上下文补全语境，可自主调用 web_search（必要时用 web_fetch 读原文）查证再答，不要瞎猜也不要轻易反问要链接。"
         : "本请求完全离线且 tools-free：不得调用、声称调用或补写任何搜索、网页、GitHub、文件或身份工具。";
       return `你正在公开群聊中扮演当前指定的一位虚构角色，只生成该角色自己的台词。
 当前角色：${character.name}
@@ -1085,7 +1101,7 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
         + `role prefixes, or extra fields. ` + (ambient ? "Choose skip if there is no appropriate reply."
           : "A real explicit @ must not be skipped.");
     }
-    let systemPrompt = buildSystemPrompt(selectedMemories);
+    let systemPrompt = buildSystemPrompt(selectedRoomMemories, selectedMemberMemories);
     const history = Array.isArray(payload.visibleHistory)
       ? [...(payload.visibleHistory as Array<{ id?: unknown }>)] : [];
     let content = JSON.stringify(payload);
@@ -1097,10 +1113,14 @@ ${ambient ? "这是主动参与的候选回复。没有合适内容时返回 ski
       payload.visibleHistory = history;
       content = JSON.stringify(payload);
     }
-    while (maxInputTokens > 0 && selectedMemories.length > 0
+    while (maxInputTokens > 0 && (selectedRoomMemories.length > 0 || selectedMemberMemories.length > 0)
       && estimateTokens(systemPrompt + "\n" + content) > maxInputTokens) {
-      selectedMemories = selectedMemories.slice(0, -1);
-      systemPrompt = buildSystemPrompt(selectedMemories);
+      if (selectedRoomMemories.length > 0) {
+        selectedRoomMemories = selectedRoomMemories.slice(0, -1);
+      } else {
+        selectedMemberMemories = selectedMemberMemories.slice(0, -1);
+      }
+      systemPrompt = buildSystemPrompt(selectedRoomMemories, selectedMemberMemories);
     }
     return Object.freeze({ ...base, systemPrompt,
       messages: Object.freeze([{ role: "user" as const, content }]) as RoomPrompt["messages"],
