@@ -41,6 +41,7 @@ import {
   RoomMemoryStore,
 } from "./memory.js";
 import type { RoomMemoryDistiller } from "./memory-distiller.js";
+import { parseOwnerControlIntent, type OwnerControlIntent } from "./control-intent.js";
 import {
   AMBIENT_HISTORY_LIMIT,
   ambientPlannerCharacters,
@@ -198,17 +199,89 @@ export class VoiceRoom {
     } catch (error) { this.store.close(); throw error; }
   }
   consumeMemoryControlFeedback(input: RoomInput): string | undefined {
+    return this.consumeControlFeedback(input);
+  }
+  consumeControlFeedback(input: RoomInput): string | undefined {
     const key = this.store.eventKey(input);
     const feedback = this.lifecycleControlFeedback.get(key);
     if (feedback !== undefined) this.lifecycleControlFeedback.delete(key);
     return feedback;
   }
-  private setMemoryControlFeedback(eventKey: string, feedback: string): void {
+  private setControlFeedback(eventKey: string, feedback: string): void {
     this.lifecycleControlFeedback.delete(eventKey);
     this.lifecycleControlFeedback.set(eventKey, feedback);
     if (this.lifecycleControlFeedback.size > 16) {
       const oldest = this.lifecycleControlFeedback.keys().next().value;
       if (oldest !== undefined) this.lifecycleControlFeedback.delete(oldest);
+    }
+  }
+  private applyOwnerControlIntent(
+    intent: OwnerControlIntent | { readonly kind: "fun_query" } | { readonly kind: "mode_query" },
+    input: RoomInput,
+    token: string,
+  ): RoomReceipt {
+    const eventKey = this.store.eventKey(input);
+    if (intent.kind === "fun") {
+      this.store.setEntertainmentMode(intent.enabled);
+      this.setControlFeedback(
+        eventKey,
+        intent.enabled
+          ? "已开启当前群娱乐模式（强人设，默认关闭深度思考）。"
+          : "已关闭娱乐模式，切回主模式（极简同侪风）。",
+      );
+      return "control";
+    }
+    if (intent.kind === "fun_query") {
+      const funEnabled = this.store.entertainmentMode();
+      this.setControlFeedback(
+        eventKey,
+        funEnabled
+          ? "当前对话风格：娱乐模式（强人设，发 /room fun off 切回主模式）"
+          : "当前对话风格：主模式（极简同侪风，发 /room fun on 开启娱乐模式）",
+      );
+      return "control";
+    }
+    if (intent.kind === "status") {
+      return "control";
+    }
+    if (intent.kind === "stop") {
+      try {
+        const result = this.store.stopLifecycleByControl(eventKey, this.readyEpoch!, token, this.now());
+        if (result.kind === "duplicate") return "duplicate";
+        if (result.kind === "rejected") return "rejected";
+        this.executionRevision = result.executionRevision;
+        this.abortLifecycleWork();
+        this.wakeLifecycleGenerations();
+        this.wakeLifecycleDelivery();
+        this.setControlFeedback(eventKey, "已停止当前回复队列。");
+        return "control";
+      } catch {
+        this.faultWorker("room-lifecycle-stop-failed");
+        return "rejected";
+      }
+    }
+    if (intent.kind === "mode_query") {
+      const currentMode = this.store.lifecycleControlState().mode === "ambient" ? "ambient" : "mention_only";
+      this.setControlFeedback(eventKey, `房间模式：${currentMode}`);
+      return "control";
+    }
+    try {
+      const result = this.store.applyLifecycleMode(intent.mode, eventKey, this.readyEpoch!, token, this.now());
+      if (result.kind === "duplicate") return "duplicate";
+      if (result.kind === "rejected") return "rejected";
+      if (result.kind === "ignored") {
+        this.setControlFeedback(eventKey, `房间模式已切换为 ${intent.mode}。`);
+        return "control";
+      }
+      this.executionRevision = result.executionRevision;
+      this.abortLifecycleWork();
+      this.wakeLifecycleGenerations();
+      this.wakeLifecycleDelivery();
+      this.setControlFeedback(eventKey, `房间模式已切换为 ${intent.mode}。`);
+      return "control";
+    } catch {
+      this.faultWorker("room-lifecycle-mode-failed");
+      return "rejected";
     }
   }
   private pruneObservedImageUrls(now: number): void {
@@ -424,7 +497,7 @@ export class VoiceRoom {
           });
           if (!remembered.ok) return "rejected";
           const verb = remembered.action === "updated" ? "已更新" : "已记住";
-          this.setMemoryControlFeedback(eventKey, `${verb} [${remembered.entry.id}]：${remembered.entry.content}`);
+          this.setControlFeedback(eventKey, `${verb} [${remembered.entry.id}]：${remembered.entry.content}`);
           return "control";
         }
         if (memoryCmd.kind === "forget") {
@@ -432,59 +505,32 @@ export class VoiceRoom {
           const feedback = forgotten.removed.length > 0
             ? `已遗忘 ${forgotten.removed.length} 条长期记忆（剩余 ${forgotten.remaining} 条）。`
             : "未找到匹配的长期记忆。";
-          this.setMemoryControlFeedback(eventKey, feedback);
+          this.setControlFeedback(eventKey, feedback);
           return "control";
         }
         const entries = this.memoryStore.list({ now: this.now() });
-        this.setMemoryControlFeedback(
+        this.setControlFeedback(
           eventKey,
           formatMemorySummary(entries, { permitsText: candidate => this.permits(candidate) }),
         );
         return "control";
       }
-      if (/^\/room\s+status$/.test(text)) return "control";
+      if (/^\/room\s+status$/.test(text)) return this.applyOwnerControlIntent({ kind: "status" }, input, token);
       if (/^\/room\s+qr$/.test(text)) return "control";
       if (/^\/room\s+digest(?:\s+(status|now|force))?$/.test(text)) return "control";
       const funCmd = /^\/room\s+fun(?:\s+(on|off))?$/i.exec(text);
       if (funCmd) {
-        if (funCmd[1]) {
-          this.store.setEntertainmentMode(funCmd[1].toLowerCase() === "on");
-        }
-        return "control";
+        return funCmd[1]
+          ? this.applyOwnerControlIntent({ kind: "fun", enabled: funCmd[1].toLowerCase() === "on" }, input, token)
+          : this.applyOwnerControlIntent({ kind: "fun_query" }, input, token);
       }
       if (/^\/room\s+stop$/.test(text)) {
-        try {
-          const result = this.store.stopLifecycleByControl(
-            this.store.eventKey(input), this.readyEpoch!, token, this.now());
-          if (result.kind === "duplicate") return "duplicate";
-          if (result.kind === "rejected") return "rejected";
-          this.executionRevision = result.executionRevision;
-          this.abortLifecycleWork();
-          this.wakeLifecycleGenerations();
-          this.wakeLifecycleDelivery();
-          return "control";
-        } catch {
-          this.faultWorker("room-lifecycle-stop-failed");
-          return "rejected";
-        }
+        return this.applyOwnerControlIntent({ kind: "stop" }, input, token);
       }
       const command = /^\/room\s+mode(?:\s+(mention_only|ambient))?$/.exec(text);
       if (!command) return "rejected";
-      if (command[1] === undefined) return "control";
-      try {
-        const result = this.store.applyLifecycleMode(command[1] as "mention_only" | "ambient",
-          this.store.eventKey(input), this.readyEpoch!, token, this.now());
-        if (result.kind === "duplicate") return "duplicate";
-        if (result.kind === "rejected" || result.kind === "ignored") return result.kind === "ignored" ? "control" : "rejected";
-        this.executionRevision = result.executionRevision;
-        this.abortLifecycleWork();
-        this.wakeLifecycleGenerations();
-        this.wakeLifecycleDelivery();
-        return "control";
-      } catch {
-        this.faultWorker("room-lifecycle-mode-failed");
-        return "rejected";
-      }
+      if (command[1] === undefined) return this.applyOwnerControlIntent({ kind: "mode_query" }, input, token);
+      return this.applyOwnerControlIntent({ kind: "mode", mode: command[1] as "mention_only" | "ambient" }, input, token);
     }
     const deliveryMode = this.store.deliveryMode();
     if (deliveryMode !== "text" && deliveryMode !== "both") return "rejected";
@@ -494,6 +540,12 @@ export class VoiceRoom {
         const character = this.config.characters.find(item => item.selfId === id);
         return character ? [character.id] : [];
       }))];
+      if (input.senderId === this.config.ownerId && explicitCharacterIds.length > 0 && !(input.images?.length)) {
+        const intent = parseOwnerControlIntent(text);
+        if (intent) {
+          return this.applyOwnerControlIntent(intent, input, token);
+        }
+      }
       const quoted = input.mentions?.length || input.replyToMessageId === undefined
         || !isQuotedContinuation(input.text)
         ? undefined : this.store.trustedLifecycleReplyTarget(input.replyToMessageId);
