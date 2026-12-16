@@ -83,18 +83,41 @@ test("buildMemoryDistillPrompt and parseDistilledMemories anonymize speakers and
     built.slotToSenderKey,
     text => !text.includes("INTERNAL_FORBIDDEN_MARKER"),
   );
-  assert.equal(parsed.length, 2);
+  // Background distiller isolates to `member` profiles and drops `room` candidates.
+  assert.equal(parsed.length, 1);
   assert.deepEqual(parsed[0], {
-    scope: "room",
-    content: "群里每周五晚九点准时组织代码走查",
-    tags: ["代码走查", "例行"],
-  });
-  assert.deepEqual(parsed[1], {
     scope: "member",
     senderKey: senderA,
     content: "主力技术栈为 Rust 与 Tokio",
     tags: ["Rust"],
   });
+
+  // Unpinned room entries must never enter distiller allowedUpdateIds.
+  const withExisting = buildMemoryDistillPrompt(rows, undefined, [
+    {
+      id: "mem-room1234",
+      scope: "room",
+      content: "手动群规一条",
+      tags: [],
+      pinned: false,
+      createdAt: baseTs,
+      updatedAt: baseTs,
+      expiresAt: null,
+    },
+    {
+      id: "mem-mem12345",
+      scope: "member",
+      senderKey: senderA,
+      content: "旧画像一条",
+      tags: [],
+      pinned: false,
+      createdAt: baseTs,
+      updatedAt: baseTs,
+      expiresAt: null,
+    },
+  ]);
+  assert.equal(withExisting.allowedUpdateIds.has("mem-room1234"), false);
+  assert.equal(withExisting.allowedUpdateIds.has("mem-mem12345"), true);
 
   // Malformed JSON fails closed cleanly
   assert.deepEqual(parseDistilledMemories("not-json", built.slotToSenderKey), []);
@@ -152,32 +175,33 @@ test("RoomMemoryDistiller extracts L3/L4 entries, persists cursor, preserves pin
     assert.equal(genCalls, 1);
     assert.equal(existsSync(join(dir, MEMORY_DISTILL_CURSOR_FILE)), false);
 
-    // 2. Retry succeeds and persists cursor + L3/L4 entries
+    // 2. Retry succeeds and persists cursor + member profile while dropping auto-generated room entries
     shouldFail = false;
     now += 5000;
     const okResult = await distiller.distillNow({ force: true });
     assert.ok(okResult);
     assert.equal(okResult.scanned, 4);
-    assert.equal(okResult.savedRoom, 1);
+    assert.equal(okResult.savedRoom, 0);
     assert.equal(okResult.savedMember, 1);
     assert.equal(okResult.skipped, 0);
     assert.equal(existsSync(join(dir, MEMORY_DISTILL_CURSOR_FILE)), true);
     const savedCursor = JSON.parse(readFileSync(join(dir, MEMORY_DISTILL_CURSOR_FILE), "utf8")) as { lastMessageId: number };
     assert.equal(savedCursor.lastMessageId, okResult.lastMessageId);
 
-    // Pinned owner fact + distilled L3 + distilled L4 all coexist
+    // Pinned owner fact + distilled member profile coexist; LLM-emitted room entry is dropped
     const all = memoryStore.list({ now });
-    assert.equal(all.length, 3);
+    assert.equal(all.length, 2);
     assert.equal(all.some(e => e.pinned && e.content.includes("群主手动置顶")), true);
 
-    // Select memories for user 20001 includes both room fact and 20001's member profile
+    // Select memories for user 20001 includes manual room fact and 20001's member profile, never dropped Node 24 noise
     const selectedForA = selectRelevantMemories({
       entries: all,
-      queryText: "后端 Node 24 数据库选型",
+      queryText: "群主手动置顶 后端 数据库选型",
       senderKey: actorA,
       now,
     });
-    assert.ok(selectedForA.some(e => e.scope === "room" && e.content.includes("Node 24")));
+    assert.equal(selectedForA.some(e => e.content.includes("Node 24")), false);
+    assert.ok(selectedForA.some(e => e.scope === "room" && e.content.includes("群主手动置顶")));
     assert.ok(selectedForA.some(e => e.scope === "member" && e.senderKey === actorA && e.content.includes("Go")));
 
     // Select memories for user 20002 must isolate 20001's member profile

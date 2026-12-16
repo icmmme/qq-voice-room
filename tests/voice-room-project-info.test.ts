@@ -88,9 +88,31 @@ test("createRoomProjectInfoToolkit loads overview, changelog, manifest, and hot-
     assert.ok(summary.includes("deepseek-reasoner"));
     assert.ok(summary.includes("gemini-flash-vision"));
 
+    const summaryRes = toolkit.query("summary");
+    assert.ok(summaryRes.design?.includes("双账号互备接入"), "summary section should include design overview");
+
     const designRes = toolkit.query("design");
     assert.equal(designRes.section, "design");
     assert.ok(designRes.design?.includes("双账号互备接入"));
+
+    // Internal group/* route IDs must be formatted cleanly without leaking internal route names.
+    const groupedToolkit = createRoomProjectInfoToolkit({
+      metaDir,
+      manifestPath,
+      models: {
+        chatModelId: "group/voice-room",
+        thinkingMode: "auto",
+        visionMode: "primary",
+        voiceEnabled: false,
+        webSearchEnabled: true,
+        digestEnabled: true,
+        digestSchedule: "08:00 Asia/Shanghai",
+      },
+    });
+    assert.equal(groupedToolkit.compactSummary().includes("group/voice-room"), false);
+    assert.ok(groupedToolkit.compactSummary().includes("模型路由组（主备容错）"));
+    assert.ok(groupedToolkit.compactSummary().includes("每日08:00技术词卡"));
+    assert.equal(groupedToolkit.query("models").models?.chatModelId, "模型路由组（主备容错）");
 
     const modelsRes = toolkit.query("models");
     assert.equal(modelsRes.models?.digestPrimary, "Antigravity (Hydrogen High)");
@@ -271,6 +293,8 @@ test("VoiceRoom injects runtime overview into systemPrompt and passes projectInf
     assert.ok(turn.naturalSystem.includes("## 运行态概览"));
     assert.ok(turn.naturalSystem.includes("20261207-164000-live01"));
     assert.ok(turn.naturalSystem.includes("- project_info："));
+    assert.ok(turn.naturalSystem.includes("唯一依据"));
+    assert.ok(turn.naturalSystem.includes("绝不能覆盖"));
   } finally {
     await room.close();
     rmSync(dir, { recursive: true, force: true });

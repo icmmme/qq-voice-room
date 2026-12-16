@@ -1,5 +1,8 @@
 # VoiceRoom 更新日志
 
+## 2026-12-16
+- 修复自我架构认知与外部项目记忆污染：后台长期记忆蒸馏收口为仅提取群友个人画像（禁止自动写入 `room` 记忆及第三方开源项目）；升级 `project_info(summary)` 返回完整架构 `overview.md`、将内部 `group/*` 路由组名格式化为公开描述，并在 Prompt 中强化【运行态概览】与 `project_info` 作为自身架构的唯一真相源。
+
 ## 2026-12-15
 - 新增群主运行时投递模式切换（`/room delivery [text|both]`、`/room text`、`/room voice [on|off]` 以及 `@bot 只发文字 / 关闭语音 / 开启语音`），可在群内直接开关纯文字模式并实时反映在 `/room status` 与运行状态中。
 - 新增可选模型主备路由（`PA_FALLBACK_BASE_URL` / `PA_FALLBACK_MODEL` / `PA_FALLBACK_API_KEY`），当主路线（如本地 Magpie 网关 `group/voice-room`）请求异常或超时返回错误时，对话生成、语音翻译与记忆蒸馏均自动无缝切换至备用模型路线（如官方 DeepSeek API）。

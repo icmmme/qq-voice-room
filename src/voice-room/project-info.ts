@@ -191,11 +191,16 @@ function parseManifest(raw: string, permitsText?: (text: string) => boolean): Ro
   }
 }
 
+function formatPublicModelLabel(modelId: string): string {
+  return modelId.startsWith("group/") ? "模型路由组（主备容错）" : modelId;
+}
+
 function sanitizeModels(
   models: RoomProjectModelSnapshot,
   permitsText?: (text: string) => boolean,
 ): RoomProjectModelSnapshot {
-  const chatModelId = sanitizeScalar(models.chatModelId, permitsText, 80) ?? "configured-model";
+  const rawChatModelId = sanitizeScalar(models.chatModelId, permitsText, 80) ?? "configured-model";
+  const chatModelId = formatPublicModelLabel(rawChatModelId);
   const thinkingMode = sanitizeScalar(models.thinkingMode, permitsText, 24) ?? "auto";
   const visionModelId = sanitizeScalar(models.visionModelId, permitsText, 80);
   const voiceEngine = sanitizeScalar(models.voiceEngine, permitsText, 48);
@@ -254,8 +259,8 @@ export function createRoomProjectInfoToolkit(options: CreateRoomProjectInfoOptio
       115,
     );
     const line2 = clipText(
-      `当前模型：主对话 ${models.chatModelId}（thinking=${models.thinkingMode}）；看图 ${formatVisionShort(models)}；语音 ${models.voiceEnabled ? (models.voiceEngine ?? "已启用") : "未启用"}；词卡 ${formatDigestShort(models)}`,
-      125,
+      `当前模型：主对话 ${models.chatModelId}（thinking=${models.thinkingMode}）；看图 ${formatVisionShort(models)}；语音 ${models.voiceEnabled ? (models.voiceEngine ?? "已启用") : "未启用"}；每日08:00技术词卡 ${formatDigestShort(models)}`,
+      160,
     );
     const lines = [line1, line2].filter(line => isPermitted(line, options.permitsText));
     const summary = lines.join("\n");
@@ -307,6 +312,7 @@ export function createRoomProjectInfoToolkit(options: CreateRoomProjectInfoOptio
         section: "summary",
         release,
         models,
+        ...(snap.design ? { design: snap.design } : {}),
         ...(topChangelog ? { changelog: topChangelog } : {}),
         recentCommits: snap.manifest.recentCommits.slice(0, 5),
         summary: snap.summary,
