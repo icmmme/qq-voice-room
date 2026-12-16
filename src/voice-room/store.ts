@@ -324,11 +324,12 @@ const POST_MVP_SCHEMA_OBJECTS = [
   "room_lifecycle_requests", "room_lifecycle_turns", "room_lifecycle_segments",
   "room_lifecycle_attempts", "room_lifecycle_receipts", "room_lifecycle_owner", "room_lifecycle_audio_fence",
 ] as const;
-const STORE_RUNBOOK = "docs/AI_VOICE_ROOM_STORE_OPERATIONS.md";
+/** The one tracked document that states the schema rules an operator must honour after a failed start. */
+const STORE_RUNBOOK = ".agents/skills/voice-room-invariants/SKILL.md";
 // Fixed metadata only: callers may show these fields without printing payloads or raw causes.
 const storeFailure = (message: string, diagnostic: string, cause: unknown) =>
   Object.assign(new Error(message, { cause }), { code: message, diagnostic, runbook: STORE_RUNBOOK });
-const bindingDiagnostic = "WorkItem/Burst绑定或状态不一致；事务已回滚。停止该房间执行，不跳过claimed、不重新入队；按运维手册离线核对并人工修复。";
+const bindingDiagnostic = "WorkItem/Burst绑定或状态不一致；事务已回滚。停止该房间执行，不跳过claimed、不重新入队；按 voice-room-invariants 核对账本不变量并人工修复。";
 
 /** Owns only room.sqlite and its lock. No PA business stores or session APIs; migrations remain room-local. */
 export class RoomStore {
@@ -457,7 +458,7 @@ export class RoomStore {
         const partial = this.db.prepare("SELECT name,type FROM sqlite_schema WHERE name IN ("
           + POST_MVP_SCHEMA_OBJECTS.map(() => "?").join(",") + ")").all(...POST_MVP_SCHEMA_OBJECTS);
         if (partial.length) {
-          throw storeFailure("room-schema-invalid", "v0数据库含队列阶段对象；拒绝升级，原数据保留。按运维手册核对部分迁移。",
+          throw storeFailure("room-schema-invalid", "v0数据库含队列阶段对象；拒绝升级，原数据保留。按 voice-room-invariants 核对部分迁移。",
             { code: "room-schema-partial-migration", objects: partial });
         }
         this.migrateZeroToOne(scope); version = 1;
@@ -482,7 +483,7 @@ export class RoomStore {
       this.checkWorkerBindings();
     }); } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === "ERR_SQLITE_ERROR") {
-        throw storeFailure("room-migration-failed", "SQLite迁移失败，事务已回滚；停止启动，保留原库并按运维手册离线检查。原始cause仅供本地诊断。", error);
+        throw storeFailure("room-migration-failed", "SQLite迁移失败，事务已回滚；停止启动，保留原库并按 voice-room-invariants 离线检查。原始cause仅供本地诊断。", error);
       }
       throw error;
     }
@@ -1568,11 +1569,11 @@ export class RoomStore {
   }
   private assertNoFutureWork(epoch: number): void {
     if (this.db.prepare("SELECT 1 FROM room_work_items WHERE status IN ('queued','claimed') AND execution_epoch>? LIMIT 1").get(epoch)) {
-      throw storeFailure("room-work-future-epoch", "队列包含未来世代；启动/恢复已拒绝且事务已回滚。停止房间，不推进世代吸收异常；按运维手册人工核对。", undefined);
+      throw storeFailure("room-work-future-epoch", "队列包含未来世代；启动/恢复已拒绝且事务已回滚。停止房间，不推进世代吸收异常；按 voice-room-invariants 人工核对。", undefined);
     }
   }
   private recoveryFailure(): Error {
-    return storeFailure("room-work-recovery-incomplete", "恢复存在残留或世代未提交；事务已回滚。停止房间，不跳过或重新入队；按运维手册人工核对。", undefined);
+    return storeFailure("room-work-recovery-incomplete", "恢复存在残留或世代未提交；事务已回滚。停止房间，不跳过或重新入队；按 voice-room-invariants 人工核对。", undefined);
   }
   private assertRecoveryComplete(): void {
     if (this.db.prepare("SELECT 1 FROM room_work_items WHERE status IN ('queued','claimed') LIMIT 1").get()) throw this.recoveryFailure();

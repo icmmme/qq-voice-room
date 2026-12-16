@@ -24,7 +24,7 @@ GitHub Actions (`Product CI`, `.github/workflows/product-ci.yml`) runs repositor
 
 - Never read or commit `.env` files, API keys, OneBot tokens, Fish reference IDs, private personas, or personal machine paths.
 - Never run tests against production `room.sqlite` or restart a live service without explicit Owner authorization.
-- Keep `room.sqlite` schema v9 backwards-compatible; back up before any migration.
+- Keep `room.sqlite` schema v11 backwards-compatible; back up before any migration.
 - Treat platform ACKs and real QQ client playback separately; synthetic tests do not substitute for real-client verification.
 
 ## Documentation Maintenance
