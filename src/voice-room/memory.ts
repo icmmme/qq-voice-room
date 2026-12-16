@@ -17,13 +17,27 @@ export const ROOM_MEMORY_FILE = "room-memory.json";
 export const ROOM_MEMORY_SCHEMA_VERSION = 1;
 export const DEFAULT_MAX_MEMORY_ENTRIES = 80;
 export const DEFAULT_MEMORY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/**
+ * What a stored entry may be, so a file written before the write cap existed still loads.
+ * Reading stays lenient; only new writes are held to `DEFAULT_MAX_WRITE_CONTENT_CHARS`.
+ */
 export const DEFAULT_MAX_MEMORY_CONTENT_CHARS = 300;
+/**
+ * What a new entry may be. The distiller asks for one sentence, and a longer entry would
+ * crowd out every other fact in an injection budget, so writes are capped far below the
+ * read limit. Existing longer entries shrink through update/expire instead of being dropped.
+ */
+export const DEFAULT_MAX_WRITE_CONTENT_CHARS = 120;
 export const DEFAULT_SELECT_MAX_ITEMS = 6;
 export const DEFAULT_SELECT_MAX_TOKENS = 400;
 export const DEFAULT_PROFILE_MAX_ITEMS = 10;
 export const DEFAULT_PROFILE_MAX_TOKENS = 600;
 export const DEFAULT_ROOM_MEMORY_MAX_ITEMS = 3;
-export const DEFAULT_ROOM_MEMORY_MAX_TOKENS = 240;
+/**
+ * Room facts carry no date suffix, so a full-length entry costs less than a profile line.
+ * Sized to hold two entries at the write cap; at 240 a single one already overflowed.
+ */
+export const DEFAULT_ROOM_MEMORY_MAX_TOKENS = 540;
 
 export type RoomMemoryScope = "room" | "member";
 
@@ -42,7 +56,10 @@ export interface RoomMemoryEntry {
 export interface RoomMemoryStoreOptions {
   readonly maxEntries?: number;
   readonly defaultTtlMs?: number | null;
+  /** What a stored entry may be. Defaults to the lenient read limit. */
   readonly maxContentChars?: number;
+  /** What a new entry may be. Defaults to the write limit. */
+  readonly maxWriteContentChars?: number;
   readonly now?: () => number;
   readonly permitsText?: (text: string) => boolean;
 }
@@ -504,9 +521,10 @@ export function selectPromptMemories(options: SelectPromptMemoriesOptions): Sele
       if (memberProfile.length >= maxMemberItems) break;
       const next = [...memberProfile, entry];
       const block = formatMemberProfileBlock(next, { permitsText: options.permitsText });
-      if (block && estimateTokens(block) <= maxMemberTokens) {
-        memberProfile.push(entry);
-      }
+      // Candidates are ranked, so the first one that no longer fits ends the fill: a later,
+      // less relevant entry must not be injected in place of the most relevant one.
+      if (!block || estimateTokens(block) > maxMemberTokens) break;
+      memberProfile.push(entry);
     }
   }
 
@@ -516,9 +534,8 @@ export function selectPromptMemories(options: SelectPromptMemoriesOptions): Sele
       if (roomContext.length >= maxRoomItems) break;
       const next = [...roomContext, entry];
       const block = formatRoomMemoryBlock(next, { permitsText: options.permitsText });
-      if (block && estimateTokens(block) <= maxRoomTokens) {
-        roomContext.push(entry);
-      }
+      if (!block || estimateTokens(block) > maxRoomTokens) break;
+      roomContext.push(entry);
     }
   }
 
@@ -621,7 +638,10 @@ export class RoomMemoryStore {
   readonly filePath: string;
   private readonly maxEntries: number;
   private readonly defaultTtlMs: number | null;
+  /** The lenient limit a stored entry may have. */
   private readonly maxContentChars: number;
+  /** The limit every new or updated entry must fit. */
+  private readonly maxWriteContentChars: number;
   private readonly now: () => number;
   private readonly customPermitsText?: (text: string) => boolean;
   private entries: RoomMemoryEntry[] = [];
@@ -638,6 +658,11 @@ export class RoomMemoryStore {
     if (!Number.isSafeInteger(maxContentChars) || maxContentChars < 20 || maxContentChars > 2000) {
       throw new Error("room-memory-max-content-invalid");
     }
+    const maxWriteContentChars = options.maxWriteContentChars ?? DEFAULT_MAX_WRITE_CONTENT_CHARS;
+    if (!Number.isSafeInteger(maxWriteContentChars) || maxWriteContentChars < 20
+      || maxWriteContentChars > maxContentChars) {
+      throw new Error("room-memory-max-write-content-invalid");
+    }
     const defaultTtlMs = options.defaultTtlMs === undefined ? DEFAULT_MEMORY_TTL_MS : options.defaultTtlMs;
     if (defaultTtlMs !== null && (!Number.isSafeInteger(defaultTtlMs) || defaultTtlMs <= 0)) {
       throw new Error("room-memory-ttl-invalid");
@@ -647,6 +672,7 @@ export class RoomMemoryStore {
     this.maxEntries = maxEntries;
     this.defaultTtlMs = defaultTtlMs;
     this.maxContentChars = maxContentChars;
+    this.maxWriteContentChars = maxWriteContentChars;
     this.now = options.now ?? Date.now;
     this.customPermitsText = options.permitsText;
     this.reload();
@@ -764,7 +790,7 @@ export class RoomMemoryStore {
       return Object.freeze({ ok: false, reason: "invalid-input" });
     }
     const content = normalizeContent(input.content);
-    if (!content || content.length > this.maxContentChars) {
+    if (!content || content.length > this.maxWriteContentChars) {
       return Object.freeze({ ok: false, reason: "invalid-input" });
     }
     if (!checkPermitsText(content, this.customPermitsText)) {
@@ -951,7 +977,7 @@ export class RoomMemoryStore {
       return Object.freeze({ ok: false, reason: "invalid-input" });
     }
     const content = normalizeContent(input.content);
-    if (!content || content.length > this.maxContentChars) {
+    if (!content || content.length > this.maxWriteContentChars) {
       return Object.freeze({ ok: false, reason: "invalid-input" });
     }
     if (!checkPermitsText(content, this.customPermitsText)) {
