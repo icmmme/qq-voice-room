@@ -10,12 +10,13 @@ import type { WorkerObligation, WorkerTurnBinding, RoomGatePermit } from "./type
 import type { RoomControlResult, RoomCharacter, RoomDelivery, RoomDeliveryMode, RoomInput, RoomMessage, RoomParticipationMode, ResolvedDeliveryMode, Trigger, TurnState } from "./types.js";
 import { sanitizeWorkerContextBudgetDiagnostic } from "./context.js";
 import type { AmbientCursor, AmbientPlannerCursorOutcome } from "./participation-planner.js";
+import { applySqlMigrations } from "./sql-migrations.js";
 
 interface State { paused: number; epoch: number; voice: number; next_index: number; ambient_at: number | null; delivery_mode: RoomDeliveryMode | null; next_accept_seq: number; mode: RoomParticipationMode; lifecycle_mode: "mention_only" | "ambient"; execution_revision: number; session_expires_at: number | null }
 const ACTIVE = "'generating','translating','text_sending','text_sent','synthesizing','audio_sending'";
 
 
-export const ROOM_SCHEMA_VERSION = 9;
+export const ROOM_SCHEMA_VERSION = 10;
 export interface RoomDeliveryAttempt {
   attemptId: string; turnId: string; workItemId: string; accountKey: string; medium: "text" | "audio";
   revision: number; grantId: string; intentAt: number; startedAt: number | null;
@@ -238,6 +239,7 @@ const BURST_STATE_BY_WORK = { claimed: "running", completed: "completed", failed
 const burstStateSql = (expression: string) => "CASE " + expression + Object.entries(BURST_STATE_BY_WORK)
   .map(([work, burst]) => " WHEN '" + work + "' THEN '" + burst + "'").join("") + " ELSE '' END";
 const timestamp = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const kvName = (s: string) => typeof s === "string" && s.length >= 1 && s.length <= 128 && !s.includes("\0");
 const code = (s: string) => typeof s === "string" && /^[a-z][a-z0-9_-]{0,79}$/.test(s);
 const lifecycleAdmissionReasons = new Set<LifecycleAdmissionReason>(
   ["explicit_direct", "quoted_direct", "ambient_group_question"]);
@@ -445,6 +447,10 @@ export class RoomStore {
       if (version === 6) { this.migrateSixToSeven(); version = 7; }
       if (version === 7) { this.migrateSevenToEight(); version = 8; }
       if (version === 8) { this.migrateEightToNine(); version = 9; }
+      // From v10 on, schema steps live in migrations/NNNN_*.sql and share this same transaction.
+      if (version < ROOM_SCHEMA_VERSION) {
+        for (const applied of applySqlMigrations(this.db, version)) version = applied;
+      }
       this.checkSchema(version);
       // Audit the original fence before runtime boot can absorb an E+1 corruption.
       this.assertNoFutureWork(this.state().epoch);
@@ -542,6 +548,9 @@ export class RoomStore {
         room_lifecycle_owner: ["id","owner_token","lease_until","execution_epoch","execution_revision"],
         room_lifecycle_audio_fence: ["id","attempt_id","started_at"],
       } : {}),
+      ...(version >= 10 ? {
+        room_kv: ["namespace","key","value","updated_at"],
+      } : {}),
     };
     for (const [table, names] of Object.entries(columns)) {
       const actual = new Set(this.db.prepare("PRAGMA table_info(" + table + ")").all().map(c => c.name));
@@ -552,7 +561,8 @@ export class RoomStore {
       ...(version >= 2 ? ["room_burst_single_running"] : []), ...(version >= 6 ? ["room_worker_turn_ordinal"] : []), ...(version >= 7 ? ["room_worker_projection_row"] : []),
       ...(version >= 8 ? ["room_delivery_medium_once"] : []),
       ...(version >= 9 ? ["room_lifecycle_request_fifo","room_lifecycle_turn_order","room_lifecycle_segment_order",
-        "room_lifecycle_attempt_started"] : [])]) {
+        "room_lifecycle_attempt_started"] : []),
+      ...(version >= 10 ? ["room_kv_namespace_updated"] : [])]) {
       if (objects.get(name) !== "index") throw new Error("room-schema-invalid");
     }
     for (const name of ["room_work_identity","room_work_terminal", ...(version >= 2
@@ -3568,6 +3578,33 @@ export class RoomStore {
   }
   schemaVersion(): number {
     return Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
+  }
+  /** Reads one namespaced value, or undefined when the row is absent. */
+  kvGet(namespace: string, key: string): string | undefined {
+    const row = this.db.prepare("SELECT value FROM room_kv WHERE namespace=? AND key=?").get(namespace, key) as { value: string } | undefined;
+    return row ? String(row.value) : undefined;
+  }
+  /** Writes one namespaced value unconditionally. */
+  kvSet(namespace: string, key: string, value: string, now: number): void {
+    if (!kvName(namespace) || !kvName(key) || typeof value !== "string" || !timestamp(now)) throw new Error("room-kv-invalid");
+    this.db.prepare(`INSERT INTO room_kv(namespace,key,value,updated_at) VALUES (?,?,?,?)
+      ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`).run(namespace, key, value, now);
+  }
+  /** Claims a row only when it is absent; false when another caller got there first. */
+  kvSetIfAbsent(namespace: string, key: string, value: string, now: number): boolean {
+    if (!kvName(namespace) || !kvName(key) || typeof value !== "string" || !timestamp(now)) throw new Error("room-kv-invalid");
+    return this.db.prepare("INSERT INTO room_kv(namespace,key,value,updated_at) VALUES (?,?,?,?) ON CONFLICT(namespace,key) DO NOTHING")
+      .run(namespace, key, value, now).changes === 1;
+  }
+  /** Overwrites only while the stored value still equals `expected`; false when someone else changed it. */
+  kvCompareAndSet(namespace: string, key: string, expected: string, next: string, now: number): boolean {
+    if (!kvName(namespace) || !kvName(key) || typeof expected !== "string" || typeof next !== "string" || !timestamp(now)) throw new Error("room-kv-invalid");
+    return this.db.prepare("UPDATE room_kv SET value=?, updated_at=? WHERE namespace=? AND key=? AND value=?").run(next, now, namespace, key, expected).changes === 1;
+  }
+  /** Deletes only while the stored value still equals `expected`; false when someone else changed it. */
+  kvDeleteIf(namespace: string, key: string, expected: string): boolean {
+    if (!kvName(namespace) || !kvName(key) || typeof expected !== "string") throw new Error("room-kv-invalid");
+    return this.db.prepare("DELETE FROM room_kv WHERE namespace=? AND key=? AND value=?").run(namespace, key, expected).changes === 1;
   }
   close() {
     if (this.closed) return;

@@ -46,4 +46,4 @@ npm.cmd run demo
 
 ## 项目起源
 
-QQ Voice Room 源自 PA 的 Voice Room 实验，现已独立演进，使用独立的公开人设文件、配置与 SQLite v9 账本（`room.sqlite`）。首次公开快照来自内部 V2 源码基线 `95e3b1e`。
+QQ Voice Room 源自 PA 的 Voice Room 实验，现已独立演进，使用独立的公开人设文件、配置与 SQLite 账本（`room.sqlite`，schema v10；v10 起的新增步骤以 `migrations/NNNN_*.sql` 编号文件落地）。首次公开快照来自内部 V2 源码基线 `95e3b1e`。

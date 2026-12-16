@@ -19,7 +19,7 @@ import {
   type RoomLifecycleDispatch,
   type RoomLifecycleWorker,
 } from "../src/voice-room/runtime.js";
-import { RoomStore, type RoomQueuePolicy } from "../src/voice-room/store.js";
+import { RoomStore, ROOM_SCHEMA_VERSION, type RoomQueuePolicy } from "../src/voice-room/store.js";
 import { RoomSendError, type RoomConfig, type RoomDependencies, type RoomInput } from "../src/voice-room/types.js";
 import type { RoomLifecycleAnswer } from "../src/voice-room/model.js";
 import {
@@ -2599,7 +2599,7 @@ test("ambient admission rechecks pause inside its transaction and resume advance
   assert.equal(rejected.kind, "reject");
   assert.equal(rejected.reason, "paused");
   assert.equal(h.room.store.lifecycleRequests().length, 1);
-  assert.equal(h.room.store.schemaVersion(), 9);
+  assert.equal(h.room.store.schemaVersion(), ROOM_SCHEMA_VERSION);
 });
 
 test("pause fences an in-flight lifecycle generation and resume advances it", async t => {
@@ -2861,17 +2861,17 @@ test("ambient planner is single-flight and the validated cursor suppresses repea
   assert.equal(h.room.store.lifecycleRequests().length, 0);
 });
 
-test("ambient cursor survives reopen in room_meta and schema remains version 9", async t => {
+test("ambient cursor survives reopen in room_meta and schema stays current", async t => {
   const root = mkdtempSync(join(tmpdir(), "pa-ambient-cursor-"));
   const file = join(root, "room.sqlite");
   const config = checkRoomConfig(roomConfig());
   let store = new RoomStore(file, config);
-  assert.equal(store.schemaVersion(), 9);
+  assert.equal(store.schemaVersion(), ROOM_SCHEMA_VERSION);
   const contextKey = "a".repeat(64);
   store.recordAmbientCursor(contextKey, "technical_defer", Date.parse("2026-11-18T05:00:00Z"));
   store.close();
   store = new RoomStore(file, config);
-  assert.equal(store.schemaVersion(), 9);
+  assert.equal(store.schemaVersion(), ROOM_SCHEMA_VERSION);
   assert.deepEqual(store.ambientCursor(), {
     contextKey,
     outcome: "technical_defer",
@@ -5002,7 +5002,7 @@ test("body retention is exact at seven days, idempotent, survives reopen and pre
   assert.equal(work.terminalReason, "delivery_cancelled");
   assert.equal(work.createdAt, outside);
   assert.equal(work.receivedAt, outside);
-  assert.equal(reopened.schemaVersion(), 9);
+  assert.equal(reopened.schemaVersion(), ROOM_SCHEMA_VERSION);
   reopened.close();
 
   const resumed = new RoomStore(file, config, { lifecycle: "connection" });
@@ -5043,7 +5043,7 @@ test("body retention is exact at seven days, idempotent, survives reopen and pre
     .get(unknownAttempt)!.n), 0);
   assert.equal(String(finalDb.prepare("SELECT attempt_id FROM room_lifecycle_audio_fence WHERE id=1")
     .get()!.attempt_id), unknownAttempt);
-  assert.equal(finalDb.prepare("PRAGMA user_version").get()!.user_version, 9);
+  assert.equal(finalDb.prepare("PRAGMA user_version").get()!.user_version, ROOM_SCHEMA_VERSION);
   assert.deepEqual(finalDb.prepare("PRAGMA foreign_key_check").all(), []);
   assert.equal(String(finalDb.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='room_work_terminal'")
     .get()!.sql), terminalTriggerSql);

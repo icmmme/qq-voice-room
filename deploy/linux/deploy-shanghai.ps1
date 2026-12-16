@@ -159,7 +159,7 @@ try {
   if (Test-Path $StageTar) { Remove-Item $StageTar -Force }
 
   try {
-    tar -czf $StageTar dist skills package.json package-lock.json release-manifest.json
+    tar -czf $StageTar dist skills migrations package.json package-lock.json release-manifest.json
     if ($LASTEXITCODE -ne 0) { throw "tar pack failed" }
 
     $remoteTar = "${RemoteBase}/voiceroom-release-${releaseId}.tar.gz"
