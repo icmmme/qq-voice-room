@@ -206,7 +206,22 @@ export interface RoomMessage {
   medium?: "text" | "voice";
 }
 
+/**
+ * The dynamic parts `systemPrompt` joins together. A renderer consumes these instead of
+ * parsing the string it was handed, so a persona file that happens to contain a heading
+ * can no longer truncate a section.
+ */
+export interface RoomPromptParts {
+  readonly characterName: string;
+  readonly persona?: string;
+  readonly projectSummary?: string;
+  readonly memoryBlock?: string;
+  readonly imageNotice?: string;
+  readonly isAmbient: boolean;
+}
+
 export interface RoomPrompt {
+  /** The audited text: every part above, joined. Privacy checks and budget estimates read this. */
   systemPrompt: string;
   messages: readonly [{ role: "user"; content: string }];
   tools: readonly [];
@@ -215,6 +230,8 @@ export interface RoomPrompt {
   accountKey: string;
   voiceKey: string;
   targetId: number;
+  /** Absent on legacy fixtures that only carry the joined string. */
+  parts?: RoomPromptParts;
 }
 export type RoomAnswer = { kind: "skip" } | { kind: "reply"; text: string };
 export interface PreparedReply {

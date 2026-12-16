@@ -1,6 +1,8 @@
 # VoiceRoom 更新日志
 
 ## 2026-12-17
+- 提示词装配改为结构化人设：新增 `persona-sections.ts`，把主模式/娱乐模式规则、工具契约与主动插话格式拆成带稳定 id 的 section，按「本轮提供的工具 / 当前风格模式 / 是否主动插话」三重门控渲染；同一回合形态下 System Prompt 字节级稳定以命中 provider 前缀缓存，且不再用正则从拼好的字符串里反解人设、记忆与图片说明（`RoomPrompt.parts` 直接携带结构化片段，旧审计串仅作兼容回退）。
+- 近期群聊窗口新增省略可见标记：选择器把「已读出但未选入」的条数写进审计 payload 的 `omittedHistory`（预算无条件预留 `ROOM_HISTORY_OMISSION_RESERVE_TOKENS`），渲染层在【近期群聊】开头补一行 `[更早的 N 条因长度或时间隔断未带入]`，运行期二次裁剪同步累加该计数，模型不再把窗口缺口误读成「没人说过」。
 - `room.sqlite` 启用 WAL 日志模式与 `synchronous=NORMAL`、64MB 页缓存、内存临时表：诊断脚本与扫码门户可在运行态写入期间并发只读，不再与写入互相阻塞；`close()` 先做 `wal_checkpoint(TRUNCATE)`，干净停止后不残留 `-wal`/`-shm` 伴生文件，现有「停进程再拷贝 SQLite」的运维流程不变。
 - 新增 `migrations/NNNN_*.sql` 迁移机制：schema v10 起的新步骤一律以编号 SQL 文件落地，按版本顺序在既有迁移事务内应用并记入 `room_migrations` 账本；每个文件必须自带匹配的 `PRAGMA user_version`，否则迁移整体回滚。v1–v9 的历史 TS 迁移保持原样。
 - schema v10 新增 `room_kv` 命名空间键值表与四个原子操作（`kvGet` / `kvSet` / `kvSetIfAbsent` / `kvCompareAndSet` / `kvDeleteIf`），为「先占位再动作、失败即回滚」的告警冷却、每日锁与游标提供数据库级 compare-and-set，不再依赖进程内状态。

@@ -11,7 +11,7 @@ import { isQuotedContinuation, ParticipationPolicy } from "./participation-polic
 import { buildVoiceTranslationPrompt, validJapaneseVoice } from "./language.js";
 import { RoomSendError, type RoomCharacter, type RoomConfig, type RoomControlAction, type RoomControlResult,
   type RoomAmbientParticipationNotice, type RoomDependencies, type RoomInput, type RoomMessage,
-  type RoomDelivery, type RoomParticipationMode, type RoomPrompt } from "./types.js";
+  type RoomDelivery, type RoomParticipationMode, type RoomPrompt, type RoomPromptParts } from "./types.js";
 import { estimateTokens } from "../prompting/token-estimate.js";
 import { ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS, ROOM_LIFECYCLE_DEEP_MAX_TOKENS, ROOM_LIFECYCLE_MAX_TOKENS,
   ROOM_LIFECYCLE_PROTOCOL_RESERVE_TOKENS, RoomModelError, type RoomHistorySearchItem,
@@ -1139,10 +1139,11 @@ export class VoiceRoom {
       : { memberProfile: [], roomContext: [] };
     let selectedRoomMemories = [...selectedMemories.roomContext];
     let selectedMemberMemories = [...selectedMemories.memberProfile];
-    const buildSystemPrompt = (
+    /** The dynamic parts of one turn, kept apart so a renderer never parses the joined string. */
+    const buildPromptParts = (
       roomEntries: typeof selectedRoomMemories,
       memberEntries: typeof selectedMemberMemories,
-    ): string => {
+    ): RoomPromptParts => {
       const roomMemoryBlock = roomEntries.length > 0
         ? formatRoomMemoryBlock(roomEntries, { permitsText: text => this.permits(text) })
         : "";
@@ -1150,14 +1151,25 @@ export class VoiceRoom {
         ? formatMemberProfileBlock(memberEntries, { permitsText: text => this.permits(text) })
         : "";
       const memoryCombined = [roomMemoryBlock, memberProfileBlock].filter(Boolean).join("\n\n");
-      const memorySection = memoryCombined ? `\n\n## 长期记忆（跨天事实与偏好）\n${memoryCombined}` : "";
       const rawProjectSummary = this.lifecycleWorker?.projectInfo?.compactSummary().trim() ?? "";
-      const projectSummarySection = rawProjectSummary && this.permits(rawProjectSummary)
-        ? `\n\n## 运行态概览\n${rawProjectSummary}`
-        : "";
-      const ambientNotice = ambient ? "\n\n这是主动参与的候选回复。" : "";
-      return `当前角色：${character.name}\n\n## 角色人设\n${persona}${projectSummarySection}${memorySection}${ambientNotice}${imageInstruction}`;
+      return Object.freeze({
+        characterName: character.name,
+        persona,
+        ...(rawProjectSummary && this.permits(rawProjectSummary) ? { projectSummary: rawProjectSummary } : {}),
+        ...(memoryCombined ? { memoryBlock: memoryCombined } : {}),
+        ...(imageInstruction ? { imageNotice: imageInstruction.replace(/^\n图片说明：/, "").trim() } : {}),
+        isAmbient: ambient,
+      });
     };
+    /** The audited text: every part joined. Privacy checks and budget estimates read this. */
+    const joinSystemPrompt = (parts: RoomPromptParts): string => [
+      `当前角色：${parts.characterName}`,
+      `## 角色人设\n${parts.persona ?? ""}`,
+      ...(parts.projectSummary ? [`## 运行态概览\n${parts.projectSummary}`] : []),
+      ...(parts.memoryBlock ? [`## 长期记忆（跨天事实与偏好）\n${parts.memoryBlock}`] : []),
+      ...(parts.isAmbient ? ["这是主动参与的候选回复。"] : []),
+      ...(parts.imageNotice ? [`图片说明：${parts.imageNotice}`] : []),
+    ].join("\n\n");
     const hasTools = request.source === "direct" && Boolean(this.lifecycleWorker?.web);
     if (deep || !options.entertainmentMode) {
       payload.outputProtocol = `Return ONLY one JSON object matching {"kind":"reply","segments":["paragraph 1",...]}. `
@@ -1171,7 +1183,8 @@ export class VoiceRoom {
         + `role prefixes, or extra fields. ` + (ambient ? "Choose skip if there is no appropriate reply."
           : "A real explicit @ must not be skipped.");
     }
-    let systemPrompt = buildSystemPrompt(selectedRoomMemories, selectedMemberMemories);
+    let promptParts = buildPromptParts(selectedRoomMemories, selectedMemberMemories);
+    let systemPrompt = joinSystemPrompt(promptParts);
     const history = Array.isArray(payload.visibleHistory)
       ? [...(payload.visibleHistory as Array<{ id?: unknown }>)] : [];
     let content = JSON.stringify(payload);
@@ -1181,6 +1194,10 @@ export class VoiceRoom {
       if (trimIndex < 0) break;
       history.splice(trimIndex, 1);
       payload.visibleHistory = history;
+      // Rows dropped here were counted as shown, so the omission note has to grow with them.
+      const alreadyOmitted = typeof payload.omittedHistory === "number" && Number.isSafeInteger(payload.omittedHistory)
+        ? payload.omittedHistory : 0;
+      payload.omittedHistory = alreadyOmitted + 1;
       content = JSON.stringify(payload);
     }
     while (maxInputTokens > 0 && (selectedRoomMemories.length > 0 || selectedMemberMemories.length > 0)
@@ -1190,9 +1207,10 @@ export class VoiceRoom {
       } else {
         selectedMemberMemories = selectedMemberMemories.slice(0, -1);
       }
-      systemPrompt = buildSystemPrompt(selectedRoomMemories, selectedMemberMemories);
+      promptParts = buildPromptParts(selectedRoomMemories, selectedMemberMemories);
+      systemPrompt = joinSystemPrompt(promptParts);
     }
-    return Object.freeze({ ...base, systemPrompt,
+    return Object.freeze({ ...base, systemPrompt, parts: promptParts,
       messages: Object.freeze([{ role: "user" as const, content }]) as RoomPrompt["messages"],
       tools: Object.freeze([]) as readonly [] });
   }

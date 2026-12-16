@@ -10,6 +10,12 @@ export type WorkerPromptBudgetDiagnostic = WorkerContextBudgetDiagnostic;
 export const ROOM_HISTORY_GAP_MS = 45 * 60 * 1000;
 export const ROOM_HISTORY_ZOMBIE_GAP_MS = 7 * 24 * 60 * 60 * 1000;
 export const ROOM_HISTORY_MAX_ROWS = 25;
+/**
+ * Tokens held back from the history input budget because the omission count is only known
+ * after selection finishes: the final payload carries `omittedHistory`, so without this
+ * reserve that last field alone could push the assembled prompt past the measured budget.
+ */
+export const ROOM_HISTORY_OMISSION_RESERVE_TOKENS = 48;
 
 export interface WebEvidenceItem {
   readonly kind: "page" | "github" | "search";
@@ -134,6 +140,7 @@ interface HistorySelection {
   selected: RoomMessage[];
   payload: string;
   state: HistorySelectionState;
+  omitted: number;
 }
 
 function chronological(messages: readonly RoomMessage[]): RoomMessage[] {
@@ -160,6 +167,8 @@ export function formatRelativeAge(nowMs: number, createdAt?: number): string | u
  * Walks newest-to-oldest and stops when adjacent messages have a gap > historyGapMs
  * (preventing overnight/stale context pollution) or when maxHistoryRows / inputBudget is reached.
  * Required target stays in every candidate; failure is explicit instead of dropping mandatory facts.
+ * The final payload additionally reports how many loaded rows were not selected, so the input
+ * budget is reduced up front by ROOM_HISTORY_OMISSION_RESERVE_TOKENS to pay for that field.
  */
 function selectHistoryForPrompt(input: {
   requiredHistory?: RoomMessage;
@@ -170,7 +179,7 @@ function selectHistoryForPrompt(input: {
   limits: Readonly<RoomLimits>;
   outputReserve: number;
   systemPrompt: string;
-  content: (selected: readonly RoomMessage[]) => string;
+  content: (selected: readonly RoomMessage[], omittedHistory?: number) => string;
   failure: (selected: readonly RoomMessage[], payload: string, state: HistorySelectionState) => never;
 }): HistorySelection {
   if (!Number.isSafeInteger(input.pageRows) || input.pageRows <= 0 || input.pageRows > 500) {
@@ -180,7 +189,8 @@ function selectHistoryForPrompt(input: {
   const selectedIds = new Set(selected.map(message => message.id));
   const loadedIds = new Set<number>();
   const state: HistorySelectionState = { historyRows: 0, historyPagesRead: 0, stoppedByBudget: false };
-  const inputBudget = calculateContextBudget(input.limits.contextTokens, input.outputReserve).inputBudget;
+  const inputBudget = calculateContextBudget(input.limits.contextTokens, input.outputReserve).inputBudget
+    - ROOM_HISTORY_OMISSION_RESERVE_TOKENS;
   const used = (payload: string) => estimateTokens(input.systemPrompt) + estimateTokens(payload);
   let payload = input.content(selected);
   if (used(payload) > inputBudget) {
@@ -251,8 +261,9 @@ function selectHistoryForPrompt(input: {
     if (next === 1) break;
     beforeId = next;
   }
-  payload = input.content(selected);
-  return { selected, payload, state };
+  const omitted = Math.max(0, state.historyRows - selected.length);
+  payload = input.content(selected, omitted);
+  return { selected, payload, state, omitted };
 }
 
 function budgetError(systemPrompt: string, payload: string, selected: readonly RoomMessage[],
@@ -293,7 +304,7 @@ function roomSystemPrompt(character: RoomCharacter, persona: string): string {
 }
 
 function roomPayload(character: RoomCharacter, target: RoomMessage, selected: readonly RoomMessage[],
-  limits: Readonly<RoomLimits>, options: RoomPromptOptions = {}): string {
+  limits: Readonly<RoomLimits>, options: RoomPromptOptions = {}, omittedHistory?: number): string {
   const nowMs = options.now ?? target.createdAt ?? Date.now();
   const quoted = options.quotedMessage && !selected.some(message => message.id === options.quotedMessage!.id)
     ? options.quotedMessage : undefined;
@@ -312,6 +323,7 @@ function roomPayload(character: RoomCharacter, target: RoomMessage, selected: re
       },
     } : {}),
     ...(options.webEvidence?.length ? { webEvidence: options.webEvidence } : {}),
+    ...(safeInteger(omittedHistory, 1) ? { omittedHistory } : {}),
     visibleHistory: selected.map(message => {
       const ago = formatRelativeAge(nowMs, message.createdAt);
       return {
@@ -345,7 +357,7 @@ export function buildRoomPromptFromPages(character: RoomCharacter, persona: stri
     limits,
     outputReserve: limits.outputTokens,
     systemPrompt,
-    content: selected => roomPayload(character, target, selected, limits, options),
+    content: (selected, omittedHistory) => roomPayload(character, target, selected, limits, options, omittedHistory),
     failure: (selected, payload, state) => budgetError(systemPrompt, payload, selected, state,
       limits, limits.outputTokens, limits.maxTextChars),
   });
