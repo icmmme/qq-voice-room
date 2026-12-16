@@ -4,6 +4,9 @@ import { fileURLToPath } from "node:url";
 
 export type RoomProjectInfoSection = "summary" | "design" | "updates" | "models";
 
+export const ROOM_PROJECT_REPO = "github.com/icmmme/qq-voice-room";
+export const ROOM_PROJECT_REPO_URL = `https://${ROOM_PROJECT_REPO}`;
+
 export interface RoomProjectModelSnapshot {
   readonly chatModelId: string;
   readonly thinkingMode: string;
@@ -33,6 +36,7 @@ export interface RoomProjectReleaseManifest {
 
 export interface RoomProjectInfoResult {
   readonly section: RoomProjectInfoSection;
+  readonly repository: string;
   readonly release: {
     readonly releaseId: string;
     readonly deployedAt?: string;
@@ -255,8 +259,8 @@ export function createRoomProjectInfoToolkit(options: CreateRoomProjectInfoOptio
 
     const latestNote = extractLatestUpdateHeadline(changelog, manifest.recentCommits);
     const line1 = clipText(
-      `项目：VoiceRoom（持续实时更新；版本 ${manifest.releaseId}${latestNote ? `；最新更新：${latestNote}` : ""}）`,
-      115,
+      `项目：VoiceRoom（唯一仓库：${ROOM_PROJECT_REPO}；持续实时更新；版本 ${manifest.releaseId}${latestNote ? `；最新更新：${latestNote}` : ""}）`,
+      165,
     );
     const line2 = clipText(
       `当前模型：主对话 ${models.chatModelId}（thinking=${models.thinkingMode}）；看图 ${formatVisionShort(models)}；语音 ${models.voiceEnabled ? (models.voiceEngine ?? "已启用") : "未启用"}；每日08:00技术词卡 ${formatDigestShort(models)}`,
@@ -285,6 +289,7 @@ export function createRoomProjectInfoToolkit(options: CreateRoomProjectInfoOptio
       if (normalizedSection === "design") {
         return Object.freeze({
           section: "design",
+          repository: ROOM_PROJECT_REPO_URL,
           release,
           ...(snap.design ? { design: snap.design } : {}),
           summary: snap.summary,
@@ -293,6 +298,7 @@ export function createRoomProjectInfoToolkit(options: CreateRoomProjectInfoOptio
       if (normalizedSection === "updates") {
         return Object.freeze({
           section: "updates",
+          repository: ROOM_PROJECT_REPO_URL,
           release,
           ...(snap.changelog ? { changelog: snap.changelog } : {}),
           recentCommits: snap.manifest.recentCommits,
@@ -302,6 +308,7 @@ export function createRoomProjectInfoToolkit(options: CreateRoomProjectInfoOptio
       if (normalizedSection === "models") {
         return Object.freeze({
           section: "models",
+          repository: ROOM_PROJECT_REPO_URL,
           release,
           models,
           summary: snap.summary,
@@ -310,6 +317,7 @@ export function createRoomProjectInfoToolkit(options: CreateRoomProjectInfoOptio
       const topChangelog = extractTopChangelogSection(snap.changelog, SUMMARY_CHANGELOG_CHARS);
       return Object.freeze({
         section: "summary",
+        repository: ROOM_PROJECT_REPO_URL,
         release,
         models,
         ...(snap.design ? { design: snap.design } : {}),
