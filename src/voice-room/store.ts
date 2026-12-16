@@ -12,11 +12,35 @@ import { sanitizeWorkerContextBudgetDiagnostic } from "./context.js";
 import type { AmbientCursor, AmbientPlannerCursorOutcome } from "./participation-planner.js";
 import { applySqlMigrations } from "./sql-migrations.js";
 
+/** One completed model call as the ledger records it. */
+export interface RoomModelUsageRecord {
+  readonly provider: string;
+  readonly model: string;
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly reasoning: number;
+}
+
+/** One stored day's totals for one model, as the column aliases return them. */
+export interface RoomModelUsageRow {
+  readonly day: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly calls: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly reasoningTokens: number;
+}
+
 interface State { paused: number; epoch: number; voice: number; next_index: number; ambient_at: number | null; delivery_mode: RoomDeliveryMode | null; next_accept_seq: number; mode: RoomParticipationMode; lifecycle_mode: "mention_only" | "ambient"; execution_revision: number; session_expires_at: number | null }
 const ACTIVE = "'generating','translating','text_sending','text_sent','synthesizing','audio_sending'";
 
 
-export const ROOM_SCHEMA_VERSION = 10;
+export const ROOM_SCHEMA_VERSION = 11;
 export interface RoomDeliveryAttempt {
   attemptId: string; turnId: string; workItemId: string; accountKey: string; medium: "text" | "audio";
   revision: number; grantId: string; intentAt: number; startedAt: number | null;
@@ -551,6 +575,10 @@ export class RoomStore {
       ...(version >= 10 ? {
         room_kv: ["namespace","key","value","updated_at"],
       } : {}),
+      ...(version >= 11 ? {
+        room_usage: ["day","provider","model","calls","input_tokens","output_tokens",
+          "cache_read_tokens","cache_write_tokens","reasoning_tokens"],
+      } : {}),
     };
     for (const [table, names] of Object.entries(columns)) {
       const actual = new Set(this.db.prepare("PRAGMA table_info(" + table + ")").all().map(c => c.name));
@@ -562,7 +590,8 @@ export class RoomStore {
       ...(version >= 8 ? ["room_delivery_medium_once"] : []),
       ...(version >= 9 ? ["room_lifecycle_request_fifo","room_lifecycle_turn_order","room_lifecycle_segment_order",
         "room_lifecycle_attempt_started"] : []),
-      ...(version >= 10 ? ["room_kv_namespace_updated"] : [])]) {
+      ...(version >= 10 ? ["room_kv_namespace_updated"] : []),
+      ...(version >= 11 ? ["room_usage_day"] : [])]) {
       if (objects.get(name) !== "index") throw new Error("room-schema-invalid");
     }
     for (const name of ["room_work_identity","room_work_terminal", ...(version >= 2
@@ -3605,6 +3634,35 @@ export class RoomStore {
   kvDeleteIf(namespace: string, key: string, expected: string): boolean {
     if (!kvName(namespace) || !kvName(key) || typeof expected !== "string") throw new Error("room-kv-invalid");
     return this.db.prepare("DELETE FROM room_kv WHERE namespace=? AND key=? AND value=?").run(namespace, key, expected).changes === 1;
+  }
+  /**
+   * Adds one completed model call to its store day's totals. A provider that reported nothing
+   * still counts as a call, so the row count stays comparable with the number of attempts.
+   */
+  recordModelUsage(usage: RoomModelUsageRecord, now: number): void {
+    if (!timestamp(now) || !kvName(usage.provider) || !kvName(usage.model)
+      || [usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.reasoning].some(n => !timestamp(n))) {
+      throw new Error("room-usage-invalid");
+    }
+    const day = new Date(now).toISOString().slice(0, 10);
+    this.db.prepare(`INSERT INTO room_usage(day,provider,model,calls,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens)
+      VALUES (?,?,?,1,?,?,?,?,?)
+      ON CONFLICT(day,provider,model) DO UPDATE SET
+        calls = calls + 1,
+        input_tokens = input_tokens + excluded.input_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+        cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+        reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens`)
+      .run(day, usage.provider, usage.model, usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.reasoning);
+  }
+  /** Token totals per model since `sinceMs` (inclusive of that instant's day), newest day first. */
+  modelUsageSince(sinceMs: number): readonly RoomModelUsageRow[] {
+    if (!timestamp(sinceMs)) throw new Error("room-usage-invalid");
+    const day = new Date(sinceMs).toISOString().slice(0, 10);
+    return this.db.prepare(`SELECT day, provider, model, calls, input_tokens AS inputTokens, output_tokens AS outputTokens,
+      cache_read_tokens AS cacheReadTokens, cache_write_tokens AS cacheWriteTokens, reasoning_tokens AS reasoningTokens
+      FROM room_usage WHERE day >= ? ORDER BY day DESC, provider, model`).all(day) as unknown as readonly RoomModelUsageRow[];
   }
   close() {
     if (this.closed) return;

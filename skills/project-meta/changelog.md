@@ -4,6 +4,7 @@
 - `room.sqlite` 启用 WAL 日志模式与 `synchronous=NORMAL`、64MB 页缓存、内存临时表：诊断脚本与扫码门户可在运行态写入期间并发只读，不再与写入互相阻塞；`close()` 先做 `wal_checkpoint(TRUNCATE)`，干净停止后不残留 `-wal`/`-shm` 伴生文件，现有「停进程再拷贝 SQLite」的运维流程不变。
 - 新增 `migrations/NNNN_*.sql` 迁移机制：schema v10 起的新步骤一律以编号 SQL 文件落地，按版本顺序在既有迁移事务内应用并记入 `room_migrations` 账本；每个文件必须自带匹配的 `PRAGMA user_version`，否则迁移整体回滚。v1–v9 的历史 TS 迁移保持原样。
 - schema v10 新增 `room_kv` 命名空间键值表与四个原子操作（`kvGet` / `kvSet` / `kvSetIfAbsent` / `kvCompareAndSet` / `kvDeleteIf`），为「先占位再动作、失败即回滚」的告警冷却、每日锁与游标提供数据库级 compare-and-set，不再依赖进程内状态。
+- schema v11 新增 `room_usage` 按天按模型 token 账本：每轮模型调用完成后经 `onUsage` 上报 provider 实际回传的 `input` / `output` / `cacheRead` / `cacheWrite` / `reasoning`，按「本轮真正作答的路线」记账（主备切换不串账），可用 `modelUsageSince()` 查询；记账失败只丢一条统计，绝不影响该轮投递。
 
 ## 2026-12-16
 - 在常驻【运行态概览】、`project_info` 与 `overview.md` 中钉死唯一开源仓库 `github.com/icmmme/qq-voice-room`，并在提示词硬规则中明确禁止照抄【近期群聊】窗口里的历史旧自述或混入任何第三方项目名称。

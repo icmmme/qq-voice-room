@@ -1493,6 +1493,11 @@ export class VoiceRoom {
             ...(projectInfo ? { projectInfo } : {}),
             ...(deep || canAutoSearch || historySearch || projectInfo ? { deadlineMs: remaining } : {}),
             ...(fetchedImages.length ? { images: fetchedImages } : {}),
+            onUsage: usage => {
+              // Ledger bookkeeping only: a failed write must never fail the turn it describes.
+              try { this.store.recordModelUsage(usage, this.now()); }
+              catch { /* A lost usage row costs one report, never a turn. */ }
+            },
           };
           return this.lifecycleWorker!.model.generate(prompt, child, maxChars, generateOptions);
         });

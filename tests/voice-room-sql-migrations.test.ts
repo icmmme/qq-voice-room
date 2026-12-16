@@ -110,9 +110,12 @@ test("a v9 database upgrades in place and a reopen applies nothing twice", t => 
   assert.equal(seeded.schemaVersion(), ROOM_SCHEMA_VERSION);
   seeded.close();
 
-  // Rewind the file to a real v9 state: no room_kv, empty ledger, version 9.
+  // Rewind the file to a real v9 state: every v10+ object gone, empty ledger, version 9.
   const rewind = new DatabaseSync(file);
-  rewind.exec("DROP TABLE room_kv; DELETE FROM room_migrations; PRAGMA user_version=9;");
+  rewind.exec(`DROP TABLE room_kv;
+    DROP TABLE room_usage;
+    DELETE FROM room_migrations;
+    PRAGMA user_version=9;`);
   assert.equal(rewind.prepare("PRAGMA user_version").get()!.user_version, 9);
   rewind.close();
 
@@ -121,13 +124,18 @@ test("a v9 database upgrades in place and a reopen applies nothing twice", t => 
   assert.equal(upgraded.kvGet("probe", "probe"), undefined, "the v10 table exists and is queryable");
   upgraded.kvSet("probe", "probe", "ok", Date.now());
   assert.equal(upgraded.kvGet("probe", "probe"), "ok");
+  upgraded.recordModelUsage({ provider: "p", model: "m", input: 1, output: 1, cacheRead: 0, cacheWrite: 0, reasoning: 0 }, Date.now());
+  assert.equal(upgraded.modelUsageSince(0).length, 1, "the v11 table exists and is queryable");
   upgraded.close();
 
   const after = new DatabaseSync(file);
   assert.ok(after.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='room_kv'").get());
   assert.ok(after.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='room_kv_namespace_updated'").get());
-  assert.deepEqual(after.prepare("SELECT version FROM room_migrations ORDER BY version").all().map(row => ({ version: Number(row.version) })),
-    [{ version: ROOM_SCHEMA_VERSION }]);
+  assert.ok(after.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='room_usage'").get());
+  assert.ok(after.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='room_usage_day'").get());
+  const applied = after.prepare("SELECT version FROM room_migrations ORDER BY version").all().map(row => Number(row.version));
+  assert.deepEqual(applied, [...applied].sort((a, b) => a - b));
+  assert.equal(applied.at(-1), ROOM_SCHEMA_VERSION, "the ledger ends on the current version");
   after.close();
 
   const reopened = new RoomStore(file, config, { lifecycle: "connection" });
@@ -136,7 +144,8 @@ test("a v9 database upgrades in place and a reopen applies nothing twice", t => 
   reopened.close();
 
   const ledger = new DatabaseSync(file);
-  assert.equal(ledger.prepare("SELECT count(*) AS n FROM room_migrations").get()!.n, 1, "a reopen applies nothing twice");
+  assert.equal(ledger.prepare("SELECT count(*) AS n FROM room_migrations").get()!.n, applied.length,
+    "a reopen applies nothing twice");
   ledger.close();
 });
 
@@ -148,7 +157,10 @@ test("a schema step that fails rolls the whole migration back", t => {
   seeded.close();
 
   const rewind = new DatabaseSync(file);
-  rewind.exec("DROP TABLE room_kv; DELETE FROM room_migrations; PRAGMA user_version=9;");
+  rewind.exec(`DROP TABLE room_kv;
+    DROP TABLE room_usage;
+    DELETE FROM room_migrations;
+    PRAGMA user_version=9;`);
   rewind.close();
 
   // A pre-existing object with the v10 name makes CREATE TABLE fail inside the migration transaction.

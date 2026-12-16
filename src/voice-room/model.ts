@@ -68,6 +68,35 @@ export interface RoomLifecycleGenerateOptions {
   readonly projectInfo?: RoomProjectInfoToolkit;
   readonly images?: readonly ImageContent[];
   readonly deadlineMs?: number;
+  /** Reports one completed model call's token usage. Observer only: it cannot change the answer. */
+  readonly onUsage?: (usage: RoomModelUsage) => void;
+}
+
+/** One completed model call: which route answered and what the provider reported it used. */
+export interface RoomModelUsage {
+  readonly provider: string;
+  readonly model: string;
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly reasoning: number;
+}
+
+const usageCount = (value: unknown): number =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
+
+/** Reads pi-ai's `Usage` off one assistant message. A provider that reports nothing yields zeros. */
+export function readModelUsage(provider: string, model: string, message: AssistantMessage): RoomModelUsage {
+  const usage = message.usage as Partial<Record<"input" | "output" | "cacheRead" | "cacheWrite" | "reasoning", unknown>> | undefined;
+  return Object.freeze({
+    provider, model,
+    input: usageCount(usage?.input),
+    output: usageCount(usage?.output),
+    cacheRead: usageCount(usage?.cacheRead),
+    cacheWrite: usageCount(usage?.cacheWrite),
+    reasoning: usageCount(usage?.reasoning),
+  });
 }
 
 export function hasVisionModel(config: ModelConfig): boolean {
@@ -1211,6 +1240,11 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           }
           try { diagnostic.result(result); } catch { diagnostic.incomplete(); }
           signal.throwIfAborted();
+          // Report the call that actually answered this round, so a provider fallback is not charged to the primary.
+          if (options.onUsage) {
+            try { options.onUsage(readModelUsage(currentModel.provider, currentModel.id, result)); }
+            catch { /* A usage observer must never fail the turn. */ }
+          }
           if (result.stopReason === "aborted") throw new RoomModelError("cancelled");
           if (diagnostic.snapshot().provider.finishReason === "content_filter") throw new RoomModelError("incomplete");
           if (result.stopReason === "error") {
