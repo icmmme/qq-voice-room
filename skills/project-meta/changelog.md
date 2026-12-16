@@ -1,5 +1,8 @@
 # VoiceRoom 更新日志
 
+## 2026-12-17
+- `room.sqlite` 启用 WAL 日志模式与 `synchronous=NORMAL`、64MB 页缓存、内存临时表：诊断脚本与扫码门户可在运行态写入期间并发只读，不再与写入互相阻塞；`close()` 先做 `wal_checkpoint(TRUNCATE)`，干净停止后不残留 `-wal`/`-shm` 伴生文件，现有「停进程再拷贝 SQLite」的运维流程不变。
+
 ## 2026-12-16
 - 在常驻【运行态概览】、`project_info` 与 `overview.md` 中钉死唯一开源仓库 `github.com/icmmme/qq-voice-room`，并在提示词硬规则中明确禁止照抄【近期群聊】窗口里的历史旧自述或混入任何第三方项目名称。
 - 修复自我架构认知与外部项目记忆污染：后台长期记忆蒸馏收口为仅提取群友个人画像（禁止自动写入 `room` 记忆及第三方开源项目）；升级 `project_info(summary)` 返回完整架构 `overview.md`、将内部 `group/*` 路由组名格式化为公开描述，并在 Prompt 中强化【运行态概览】与 `project_info` 作为自身架构的唯一真相源。

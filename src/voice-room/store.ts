@@ -327,7 +327,8 @@ export class RoomStore {
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(file); this.db = db;
-      db.exec("PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON;");
+      // WAL lets diagnostics and the QR portal read while the runtime writes; the last clean close removes -wal/-shm.
+      db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON; PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY;");
       this.migrate();
       this.actorKey = (db.prepare("SELECT value FROM room_meta WHERE key='actor_key'").get() as { value: string }).value;
       if (runtime) this.transaction(() => {
@@ -3571,6 +3572,10 @@ export class RoomStore {
   close() {
     if (this.closed) return;
     this.closed = true;
-    try { this.db.close(); } finally { this.releaseLock(); }
+    try {
+      // Fold the WAL back into room.sqlite so a copy taken right after a clean stop is complete on its own.
+      try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch { /* The WAL is still recoverable without it. */ }
+      this.db.close();
+    } finally { this.releaseLock(); }
   }
 }
