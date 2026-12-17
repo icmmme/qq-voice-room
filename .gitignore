@@ -12,3 +12,9 @@ data/
 *.log
 *.tsbuildinfo
 release-manifest.json
+# One-off eval harnesses and their datasets: local comparison tools, never part of the repo.
+scripts/eval-*.ts
+scripts/eval-*.js
+scripts/eval-*.mjs
+eval/
+*.eval.json

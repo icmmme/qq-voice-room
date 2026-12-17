@@ -202,7 +202,7 @@ test("RoomMemoryStore sources are validated, merged on update, and survive a rel
 });
 
 /**
- * Forget as Joye's soft delete: the row stays with its text cleared, so the rows it came
+ * Forget softly: the row stays with its text cleared, so the rows it came
  * from cannot be distilled into the same fact again, while nothing lists or injects it.
  */
 test("RoomMemoryStore forgets softly: the row stops counting, stops injecting, and cannot come back", t => {

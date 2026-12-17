@@ -143,7 +143,7 @@ test("prepareNaturalRoomPrompt places asker profile near current message, filter
     store.remember({
       scope: "room",
       pinned: true,
-      content: "讨论仓库包括 Joye-Co/qqbot",
+      content: "讨论仓库包括 example-org/other-bot",
       now: now - 5000,
     });
     store.remember({
@@ -196,7 +196,7 @@ test("prepareNaturalRoomPrompt places asker profile near current message, filter
 
     // Dynamic profile/room facts and personaFile stripped from Main Mode systemPrompt
     assert.equal(prepared.systemPrompt.includes("macOS 开发"), false);
-    assert.equal(prepared.systemPrompt.includes("Joye-Co/qqbot"), false);
+    assert.equal(prepared.systemPrompt.includes("example-org/other-bot"), false);
     assert.equal(prepared.systemPrompt.includes("测试人设"), false);
     assert.ok(prepared.systemPrompt.includes("7c. 指代消歧与画像使用"));
     assert.ok(prepared.systemPrompt.includes("1b. 主动搜索是第一直觉"));
