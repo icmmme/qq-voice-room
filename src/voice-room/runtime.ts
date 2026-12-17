@@ -41,6 +41,7 @@ import {
   RoomMemoryStore,
 } from "./memory.js";
 import type { RoomMemoryDistiller } from "./memory-distiller.js";
+import type { RoomMemoryCompactor } from "./memory-compactor.js";
 import { parseOwnerControlIntent, type OwnerControlIntent } from "./control-intent.js";
 import {
   AMBIENT_HISTORY_LIMIT,
@@ -83,6 +84,7 @@ export interface RoomLifecycleWorker {
   imageFetcher?: RoomImageFetcher;
   memoryStore?: RoomMemoryStore;
   memoryDistiller?: RoomMemoryDistiller;
+  memoryCompactor?: RoomMemoryCompactor;
   ambientPlanner?: RoomAmbientPlanner;
   projectInfo?: RoomProjectInfoToolkit;
   apiTimeoutMs: number;
@@ -179,6 +181,7 @@ export class VoiceRoom {
   private readonly lifecycleControlFeedback = new Map<string, string>();
   private memoryStore?: RoomMemoryStore;
   private memoryDistiller?: RoomMemoryDistiller;
+  private memoryCompactor?: RoomMemoryCompactor;
   private readonly lifecycleGenerationTasks = new Set<Promise<void>>();
   private readonly ambientTimers = new Set<ReturnType<typeof setTimeout>>();
   private ambientPlan?: { readonly controller: AbortController; readonly promise: Promise<void> };
@@ -685,6 +688,7 @@ export class VoiceRoom {
     this.lifecycleWorker = options;
     if (options.memoryStore !== undefined) this.memoryStore = options.memoryStore;
     if (options.memoryDistiller !== undefined) this.memoryDistiller = options.memoryDistiller;
+    if (options.memoryCompactor !== undefined) this.memoryCompactor = options.memoryCompactor;
     this.store.setLifecyclePauseListener(paused => this.onLifecyclePauseChange(paused));
     this.store.beginDeliveryExecution();
     const fence = {};
@@ -1075,6 +1079,15 @@ export class VoiceRoom {
     delete payload.search;
     delete payload.github;
     delete payload.directPage;
+    // The rolling summary of what fell out of the window rides in the payload, so the same
+    // budget and privacy checks that cover the window cover it. A read that fails only costs
+    // the turn its background: the window below is complete on its own.
+    try {
+      const summaryText = this.store.memorySummary()?.text;
+      if (typeof summaryText === "string" && summaryText.trim() && this.permits(summaryText)) {
+        payload.summaryBlock = summaryText.trim();
+      }
+    } catch { /* No summary this turn. */ }
     const now = this.now();
     this.pruneObservedImageUrls(now);
     const cachedImages = this.recentImageCache.list(now);
@@ -1188,6 +1201,14 @@ export class VoiceRoom {
     const history = Array.isArray(payload.visibleHistory)
       ? [...(payload.visibleHistory as Array<{ id?: unknown }>)] : [];
     let content = JSON.stringify(payload);
+    // The summary goes before any window row: a shorter window still reads correctly, while a
+    // dropped summary loses the whole earlier conversation and the omission note below only
+    // says how many rows were left out.
+    if (maxInputTokens > 0 && payload.summaryBlock !== undefined
+      && estimateTokens(systemPrompt + "\n" + content) > maxInputTokens) {
+      delete payload.summaryBlock;
+      content = JSON.stringify(payload);
+    }
     while (maxInputTokens > 0 && history.length > 1
       && estimateTokens(systemPrompt + "\n" + content) > maxInputTokens) {
       const trimIndex = history.findIndex(item => item.id !== target.id);
@@ -1240,6 +1261,15 @@ export class VoiceRoom {
       if (this.lifecycleWakeRequested && this.workerPhase === "ready" && !this.closed) this.wakeLifecycleGenerations();
     });
   }
+  /**
+   * Compaction runs after a turn settles, never inside it: it only compresses rows that are
+   * already outside the recent-chat window, so the next turn can read it and this one cannot
+   * wait on it.
+   */
+  private wakeMemoryCompaction(): void {
+    if (this.closed || this.workerPhase !== "ready" || !this.memoryCompactor) return;
+    void this.memoryCompactor.compactNow().catch(() => { /* A failed compaction never fails a turn. */ });
+  }
   private async pumpLifecycleGenerations(): Promise<void> {
     while (this.workerPhase === "ready" && !this.closed) {
       this.lifecycleWakeRequested = false;
@@ -1258,6 +1288,7 @@ export class VoiceRoom {
           this.lifecycleGenerationTasks.delete(task);
           this.wakeLifecycleGenerations();
           this.wakeLifecycleDelivery();
+          this.wakeMemoryCompaction();
         });
         this.lifecycleGenerationTasks.add(task);
         void task.catch(() => { /* The task settles the turn or the owner is already fenced. */ });
@@ -2175,6 +2206,7 @@ export class VoiceRoom {
     this.lifecycleDeliveryWakeRequested = false;
     this.stopLifecycleLease();
     this.memoryDistiller?.stop();
+    this.memoryCompactor?.stop();
     this.stopLifecycleRetention();
     try { this.store.cancelLifecycleAll("lifecycle_fault", this.now()); }
     catch { /* The control fence below remains fail-closed. */ }
@@ -2207,6 +2239,7 @@ export class VoiceRoom {
     this.stopLifecycleLease();
     this.stopLifecycleRetention();
     this.memoryDistiller?.stop();
+    this.memoryCompactor?.stop();
     this.closePromise = (async () => {
       try { await this.startupPromise?.catch(() => {}); }
       finally {
@@ -2230,6 +2263,7 @@ export class VoiceRoom {
     this.lifecycleDeliveryWakeRequested = false;
     this.stopLifecycleLease();
     this.memoryDistiller?.stop();
+    this.memoryCompactor?.stop();
     this.stopLifecycleRetention();
     const observeUntil = Date.now() + worker.apiTimeoutMs;
     this.receiptDrainDeadline = observeUntil + this.closePolicy.drainMs;

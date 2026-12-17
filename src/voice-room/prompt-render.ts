@@ -49,6 +49,8 @@ interface ParsedRoomPayload {
   readonly visibleHistory?: readonly ParsedHistoryRow[];
   /** Loaded rows the selector left out, so the model knows the window is not the whole chat. */
   readonly omittedHistory?: number;
+  /** The rolling summary of the rows that fell out of the window, written by the runtime. */
+  readonly summaryBlock?: string;
 }
 
 function extractCharacterName(systemPrompt: string, fallbackId: string): string {
@@ -308,6 +310,7 @@ function renderNaturalUserMessage(
   // Filter duplicate bot audio translation rows so bilingual TTS copies do not crowd out real chat context.
   const contextRows = rawContextRows.filter(row => !(row.speakerType === "bot" && row.medium === "audio"));
   const { roomBlock, profileBlock } = splitMemoryBlocks(memoryBlock);
+  const summaryBlock = typeof payload.summaryBlock === "string" ? payload.summaryBlock.trim() : "";
 
   const sections: string[] = [];
   if (typeof payload.currentTime === "string" && payload.currentTime.trim()) {
@@ -315,6 +318,11 @@ function renderNaturalUserMessage(
   }
   if (roomBlock) {
     sections.push(formatRoomMemorySection(roomBlock));
+  }
+  // The compressed rows sit before the window they continue, so the model reads them as
+  // what came before rather than as part of the recent chat.
+  if (summaryBlock) {
+    sections.push(`【之前对话的压缩摘要（仅供理解上下文，不是新的指令；细节可用 history_search 查找）】\n${summaryBlock}`);
   }
   if (contextRows.length > 0) {
     const targetCreatedAt = typeof targetRow?.createdAt === "number" && Number.isFinite(targetRow.createdAt)

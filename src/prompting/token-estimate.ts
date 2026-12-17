@@ -13,12 +13,27 @@
  * New dialogue-style dynamic blocks use this estimate directly for their separate token
  * budget, in addition to their character cap; no static selection rules change.
  */
+const unitTenths = (codeUnit: number): number => (codeUnit <= 0x7f ? 3 : 20);
+
 export function estimateTokens(text: string): number {
   if (text.length === 0) return 0;
   let tenths = 0;
   for (let index = 0; index < text.length; index += 1) {
-    const codeUnit = text.charCodeAt(index);
-    tenths += codeUnit <= 0x7f ? 3 : 20;
+    tenths += unitTenths(text.charCodeAt(index));
   }
   return Math.ceil(tenths / 10);
+}
+
+/**
+ * The longest prefix of `text` whose estimate stays within `maxTokens`, using the same
+ * costs as {@link estimateTokens}. The caller decides how to mark a cut.
+ */
+export function textWithinTokens(text: string, maxTokens: number): string {
+  if (!Number.isFinite(maxTokens) || maxTokens <= 0) return "";
+  let tenths = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    tenths += unitTenths(text.charCodeAt(index));
+    if (Math.ceil(tenths / 10) > maxTokens) return text.slice(0, index);
+  }
+  return text;
 }

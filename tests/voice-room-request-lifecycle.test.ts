@@ -4722,6 +4722,7 @@ test("body retention inventory reports a body-free no-op before the seven-day wi
   assert.equal(report.changed, false);
   assert.deepEqual(report.counts, {
     messageBodiesRedacted: 0,
+    memorySummariesDeleted: 0,
     deliveryBodiesNulled: 0,
     workPayloadsRedacted: 0,
     lifecycleRequestPayloadsRedacted: 0,
@@ -4730,6 +4731,7 @@ test("body retention inventory reports a body-free no-op before the seven-day wi
   assert.deepEqual(report.reasons, []);
   assert.deepEqual(report.inventory, [
     { table: "room_messages", column: "text", meaning: "message_body" },
+    { table: "room_memory_summaries", column: "text", meaning: "summary_body" },
     { table: "room_deliveries", column: "semantic_text", meaning: "generated_text" },
     { table: "room_deliveries", column: "voice_text", meaning: "voice_translation" },
     { table: "room_work_items", column: "payload_json", meaning: "request_body_json" },
@@ -4943,6 +4945,7 @@ test("body retention is exact at seven days, idempotent, survives reopen and pre
   assert.equal(report.changed, true);
   assert.deepEqual(report.counts, {
     messageBodiesRedacted: 6,
+    memorySummariesDeleted: 0,
     deliveryBodiesNulled: 2,
     workPayloadsRedacted: 1,
     lifecycleRequestPayloadsRedacted: 3,
@@ -5019,6 +5022,7 @@ test("body retention is exact at seven days, idempotent, survives reopen and pre
   assert.equal(repeated.changed, false);
   assert.deepEqual(repeated.counts, {
     messageBodiesRedacted: 0,
+    memorySummariesDeleted: 0,
     deliveryBodiesNulled: 0,
     workPayloadsRedacted: 0,
     lifecycleRequestPayloadsRedacted: 0,

@@ -22,7 +22,7 @@ description: >-
 
 ## SQLite Schema & Two Skill Directories
 
-- **Schema v11 compatibility**: keep `room.sqlite` schema v11 backwards-compatible. Back up before any migration, and never drop/rename tables or columns without explicit Owner authorization. Schema steps from v10 on live in `migrations/NNNN_*.sql` and must state the `PRAGMA user_version` they land on.
+- **Schema v12 compatibility**: keep `room.sqlite` schema v12 backwards-compatible. Back up before any migration, and never drop/rename tables or columns without explicit Owner authorization. Schema steps from v10 on live in `migrations/NNNN_*.sql` and must state the `PRAGMA user_version` they land on.
 - **Skill directory split**: `.agents/skills/*/SKILL.md` holds engineering rules for Coding Agents; `skills/*/SKILL.md` holds hot-reloaded runtime group-chat skills for the bot. Never mix them.
 
 ## Test & Hygiene Discipline

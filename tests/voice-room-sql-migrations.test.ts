@@ -114,6 +114,8 @@ test("a v9 database upgrades in place and a reopen applies nothing twice", t => 
   const rewind = new DatabaseSync(file);
   rewind.exec(`DROP TABLE room_kv;
     DROP TABLE room_usage;
+    DROP TABLE room_memory_summaries;
+    DROP TABLE room_memory_covers;
     DELETE FROM room_migrations;
     PRAGMA user_version=9;`);
   assert.equal(rewind.prepare("PRAGMA user_version").get()!.user_version, 9);
@@ -126,6 +128,7 @@ test("a v9 database upgrades in place and a reopen applies nothing twice", t => 
   assert.equal(upgraded.kvGet("probe", "probe"), "ok");
   upgraded.recordModelUsage({ provider: "p", model: "m", input: 1, output: 1, cacheRead: 0, cacheWrite: 0, reasoning: 0 }, Date.now());
   assert.equal(upgraded.modelUsageSince(0).length, 1, "the v11 table exists and is queryable");
+  assert.equal(upgraded.memorySummary(), undefined, "the v12 table exists and is queryable");
   upgraded.close();
 
   const after = new DatabaseSync(file);
@@ -133,6 +136,8 @@ test("a v9 database upgrades in place and a reopen applies nothing twice", t => 
   assert.ok(after.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='room_kv_namespace_updated'").get());
   assert.ok(after.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='room_usage'").get());
   assert.ok(after.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='room_usage_day'").get());
+  assert.ok(after.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='room_memory_summaries'").get());
+  assert.ok(after.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='room_memory_covers'").get());
   const applied = after.prepare("SELECT version FROM room_migrations ORDER BY version").all().map(row => Number(row.version));
   assert.deepEqual(applied, [...applied].sort((a, b) => a - b));
   assert.equal(applied.at(-1), ROOM_SCHEMA_VERSION, "the ledger ends on the current version");
@@ -159,6 +164,8 @@ test("a schema step that fails rolls the whole migration back", t => {
   const rewind = new DatabaseSync(file);
   rewind.exec(`DROP TABLE room_kv;
     DROP TABLE room_usage;
+    DROP TABLE room_memory_summaries;
+    DROP TABLE room_memory_covers;
     DELETE FROM room_migrations;
     PRAGMA user_version=9;`);
   rewind.close();

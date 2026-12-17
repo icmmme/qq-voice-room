@@ -7,6 +7,7 @@ import type { RoomAnswer, RoomPrompt } from "./types.js";
 import { RoomModelDiagnostics, type RoomModelDiagnostic } from "./model-diagnostics.js";
 import { isProviderProgressChunk, ProgressWatch, progressLimits, wallClock } from "./progress-watch.js";
 import type { MemoryDistillGenerator } from "./memory-distiller.js";
+import type { MemoryCompactGenerator } from "./memory-compactor.js";
 import { prepareNaturalRoomPrompt } from "./prompt-render.js";
 import type { RoomProjectInfoSection, RoomProjectInfoToolkit } from "./project-info.js";
 import { semanticChunks } from "./semantic-chunks.js";
@@ -1043,6 +1044,27 @@ export function roomWorkerVoiceTranslator(config: ModelConfig, roomDataDir: stri
 export function roomMemoryDistillGenerator(config: ModelConfig, roomDataDir: string): MemoryDistillGenerator {
   const maxTokens = 512;
   const getRuntime = createRuntimeAccessor(config, roomDataDir, 1024);
+  return async (systemPrompt: string, userMessage: string, signal: AbortSignal): Promise<string> => {
+    signal.throwIfAborted();
+    const runtime = await getRuntime();
+    signal.throwIfAborted();
+    const completed = await completeSingleTurnWithFallback({
+      runtime,
+      config,
+      systemPrompt,
+      userMessages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
+      maxTokens,
+      timeoutMs: 30_000,
+      signal,
+    });
+    return extractAssistantText(completed.result.content);
+  };
+}
+
+/** Background generator for context compaction, on the same single-turn route as distillation. */
+export function roomMemoryCompactGenerator(config: ModelConfig, roomDataDir: string): MemoryCompactGenerator {
+  const maxTokens = 1024;
+  const getRuntime = createRuntimeAccessor(config, roomDataDir, maxTokens);
   return async (systemPrompt: string, userMessage: string, signal: AbortSignal): Promise<string> => {
     signal.throwIfAborted();
     const runtime = await getRuntime();

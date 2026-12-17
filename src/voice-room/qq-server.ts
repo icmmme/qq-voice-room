@@ -16,11 +16,17 @@ import type { RoomImageFetcher } from "./image.js";
 import { shouldDeliverAsForwardCard } from "./delivery-policy.js";
 import { userNotice } from "./user-notice.js";
 import { formatMemorySummary, parseMemoryCommand, RoomMemoryStore } from "./memory.js";
+import { ROOM_HISTORY_MAX_ROWS } from "./context.js";
 import {
   RoomMemoryDistiller,
   type MemoryDistillGenerator,
   type MemoryDistillResult,
 } from "./memory-distiller.js";
+import {
+  RoomMemoryCompactor,
+  type MemoryCompactGenerator,
+  type MemoryCompactNotice,
+} from "./memory-compactor.js";
 import type { RoomDigestConfig } from "./digest-config.js";
 import {
   parseDailyDigestPayload,
@@ -81,6 +87,8 @@ export async function startRoomQq(settings: RoomQqSettings,
       memoryStore?: RoomMemoryStore;
       distillMemory?: MemoryDistillGenerator;
       onMemoryDistilled?: (result: MemoryDistillResult) => void;
+      compactMemory?: MemoryCompactGenerator;
+      onMemoryCompacted?: (notice: MemoryCompactNotice) => void;
       digestConfig?: RoomDigestConfig;
       digestFallbackModelId?: string;
       digestGenerator?: (ctx: DigestGenerationContext, signal: AbortSignal) => Promise<DigestGenerateResult>;
@@ -124,6 +132,7 @@ export async function startRoomQq(settings: RoomQqSettings,
   const memoryStore = deps.memoryStore
     ?? (workerSelected ? new RoomMemoryStore(settings.dataDir, { permitsText: deps.permitsText, now: deps.now }) : undefined);
   let memoryDistiller: RoomMemoryDistiller | undefined;
+  let memoryCompactor: RoomMemoryCompactor | undefined;
   // Reuse the lifecycle model endpoint through its existing JSON envelope. This
   // keeps production on the same model/config as lifecycle generation and adds
   // no second provider, dependency, config field or test-only entry point.
@@ -199,6 +208,7 @@ export async function startRoomQq(settings: RoomQqSettings,
       ...(deps.imageFetcher ? { imageFetcher: deps.imageFetcher } : {}),
       ...(memoryStore ? { memoryStore } : {}),
       ...(memoryDistiller ? { memoryDistiller } : {}),
+      ...(memoryCompactor ? { memoryCompactor } : {}),
       ...(deps.projectInfo ? { projectInfo: deps.projectInfo } : {}),
       apiTimeoutMs: settings.apiTimeoutMs,
       closePolicy, dispatch: async request => {
@@ -266,6 +276,18 @@ export async function startRoomQq(settings: RoomQqSettings,
       permitsText: deps.permitsText,
       now: deps.now,
       onDistilled: deps.onMemoryDistilled,
+    });
+  }
+  if (workerSelected && deps.compactMemory) {
+    // The window the prompt selects is the one compaction overflows from: rows older than
+    // `ROOM_HISTORY_MAX_ROWS` are never shown again, so they are what the summary is for.
+    memoryCompactor = new RoomMemoryCompactor({
+      store: room.store,
+      generate: deps.compactMemory,
+      permitsText: deps.permitsText,
+      now: deps.now,
+      windowRows: ROOM_HISTORY_MAX_ROWS,
+      ...(deps.onMemoryCompacted ? { onCompacted: deps.onMemoryCompacted } : {}),
     });
   }
   const findHealthyDigestPeer = () => {

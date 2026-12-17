@@ -9,11 +9,11 @@ System Prompt 由 `persona-sections.ts` 的结构化 section 渲染：每条 sec
 - **双账号互备接入**：通过 NapCat Universal 反向 WebSocket 连接；支持断线宽限、心跳/假在线探活，以及另一账号向主人私聊发二维码的互助扫码救援。
 - **双角色状态机与确定性控制**：围绕群聊时间线统一调度显式 `@` 回复与主动插话（Ambient），保证角色口吻隔离、不抢话且防重复发送；房主可通过 `/room ...` 斜杠指令或显式 `@bot` 纯文本自然语言短句（如切换娱乐/主模式、开关主动插话、切换纯文字/文字+语音投递、查状态、停止回复）零 LLM 开销切换状态。
 - **分层投递策略**：日常短聊默认文字气泡＋日语语音（Fish TTS）；当内容较长或包含多段深度拆解时，自动切换为合并转发长文卡片（纯文字不配音），并内置语音生成失败时对显式 `@` 的降级保底。
-- **账本存储**：单文件 `room.sqlite`（WAL 模式，schema v11）承载队列、投递与生命周期账本；v10 起新增 schema 步骤以 `migrations/NNNN_*.sql` 编号文件落地并在同一迁移事务内应用，另含 `room_kv` 命名空间键值表（原子 compare-and-set）与 `room_usage` 按天按模型 token 账本。
+- **账本存储**：单文件 `room.sqlite`（WAL 模式，schema v12）承载队列、投递与生命周期账本；v10 起新增 schema 步骤以 `migrations/NNNN_*.sql` 编号文件落地并在同一迁移事务内应用，另含 `room_kv` 命名空间键值表（原子 compare-and-set）、`room_usage` 按天按模型 token 账本，以及上下文压缩用的 `room_memory_summaries`（滚动摘要正文，随来源行出保留窗口即删除）与 `room_memory_covers`（覆盖水位，只存 id 与时间）。
 
 ## 3. 记忆、上下文与多模态
 - **四层记忆体系**：
-  - L1 近期群聊窗口（带时间隔断标记与语音播报文本去重，自动处理隔夜与长间隔话题切换）；
+  - L1 近期群聊窗口（带时间隔断标记与语音播报文本去重，自动处理隔夜与长间隔话题切换；滑出窗口的行由后台压缩成一份滚动摘要 `room_memory_summaries`，以覆盖水位 `room_memory_covers` 保证每行只被压缩一次，摘要随 user message 注入而不进 System Prompt，摘要随其最新来源行出保留窗口即删除）；
   - L2 本地历史回查工具（`history_search`，按关键词回查 7 天内本群公开讨论）；
   - L3/L4 跨天长期记忆（后台增量蒸馏严格仅提取群友个人画像，不自动写入群记忆或外部开源项目；全群共识仅保留房主 `/room remember` 手动约定；每条画像归入固定分类 `learning`/`goal`/`preference`/`status`/`level:<领域>`，注入时由程序渲染类别标签；每条记忆记录它依据的聊天行 `sources`，`/room forget` 为软删除——清空正文但保留行与来源一段时间，阻止同一段聊天再次被蒸馏成同一条事实；配合画像优先冷启动 Prompt 组装）。
 - **实时联网与看图**：支持自主联网搜索（`web_search` 按 Exa → Tavily → Bocha 自动降级并支持对冲竞速与 LRU 缓存）与公开网页/GitHub/X 抓取（`web_fetch`），内置 DSML/工具标记泄漏单次重试兜底；支持配置 `PA_FALLBACK_*` 主备模型路线自动切换（如本地网关优先、官方 API 备用）；支持多图视觉识别及 10 分钟内近期图片缓存回忆（不落盘保存原图）。

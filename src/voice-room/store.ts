@@ -36,11 +36,32 @@ export interface RoomModelUsageRow {
   readonly reasoningTokens: number;
 }
 
+/** The one rolling summary of the room rows that fell out of the recent-chat window. */
+export interface RoomMemorySummary {
+  readonly text: string;
+  readonly firstMessageId: number;
+  readonly firstMessageAt: number;
+  readonly lastMessageId: number;
+  readonly lastMessageAt: number;
+  readonly messages: number;
+  readonly tokens: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+/** The row every later compaction must start after. Ids and times only, so it outlives the summary body. */
+export interface RoomMemoryCover {
+  readonly throughMessageId: number;
+  readonly throughMessageAt: number;
+  readonly messages: number;
+  readonly updatedAt: number;
+}
+
 interface State { paused: number; epoch: number; voice: number; next_index: number; ambient_at: number | null; delivery_mode: RoomDeliveryMode | null; next_accept_seq: number; mode: RoomParticipationMode; lifecycle_mode: "mention_only" | "ambient"; execution_revision: number; session_expires_at: number | null }
 const ACTIVE = "'generating','translating','text_sending','text_sent','synthesizing','audio_sending'";
 
 
-export const ROOM_SCHEMA_VERSION = 11;
+export const ROOM_SCHEMA_VERSION = 12;
 export interface RoomDeliveryAttempt {
   attemptId: string; turnId: string; workItemId: string; accountKey: string; medium: "text" | "audio";
   revision: number; grantId: string; intentAt: number; startedAt: number | null;
@@ -288,6 +309,7 @@ const parseLifecycleSeenMarker = (value: unknown): LifecycleSeenMarker | null =>
 };
 const ROOM_BODY_INVENTORY_ITEMS = [
   { table: "room_messages", column: "text", timeColumn: "created_at", meaning: "message_body" },
+  { table: "room_memory_summaries", column: "text", timeColumn: "last_message_at", meaning: "summary_body" },
   { table: "room_deliveries", column: "semantic_text", timeColumn: "created_at", meaning: "generated_text" },
   { table: "room_deliveries", column: "voice_text", timeColumn: "created_at", meaning: "voice_translation" },
   { table: "room_work_items", column: "payload_json", timeColumn: "created_at", meaning: "request_body_json" },
@@ -299,6 +321,7 @@ export const ROOM_BODY_INVENTORY = Object.freeze(ROOM_BODY_INVENTORY_ITEMS.map(i
 export type RoomBodyInventoryColumn = (typeof ROOM_BODY_INVENTORY_ITEMS)[number];
 export interface RoomRetentionCounts {
   readonly messageBodiesRedacted: number;
+  readonly memorySummariesDeleted: number;
   readonly deliveryBodiesNulled: number;
   readonly workPayloadsRedacted: number;
   readonly lifecycleRequestPayloadsRedacted: number;
@@ -579,6 +602,11 @@ export class RoomStore {
       ...(version >= 11 ? {
         room_usage: ["day","provider","model","calls","input_tokens","output_tokens",
           "cache_read_tokens","cache_write_tokens","reasoning_tokens"],
+      } : {}),
+      ...(version >= 12 ? {
+        room_memory_summaries: ["id","text","first_message_id","first_message_at","last_message_id","last_message_at",
+          "messages","tokens","created_at","updated_at"],
+        room_memory_covers: ["id","through_message_id","through_message_at","messages","updated_at"],
       } : {}),
     };
     for (const [table, names] of Object.entries(columns)) {
@@ -2988,6 +3016,7 @@ export class RoomStore {
       this.verifyBodyInventory();
       const counts: RoomRetentionCounts = {
         messageBodiesRedacted: 0,
+        memorySummariesDeleted: 0,
         deliveryBodiesNulled: 0,
         workPayloadsRedacted: 0,
         lifecycleRequestPayloadsRedacted: 0,
@@ -2997,6 +3026,11 @@ export class RoomStore {
       const reasons = new Set<string>();
 
       mutableCounts.messageBodiesRedacted = this.pruneExpiredHistory(cutoff, now);
+
+      // A summary never outlives the newest row it was written from, so it cannot keep a body
+      // alive past the window. The cover keeps only ids and times, so it stays.
+      mutableCounts.memorySummariesDeleted = Number(this.db.prepare(
+        "DELETE FROM room_memory_summaries WHERE last_message_at < ?").run(cutoff).changes);
 
       mutableCounts.deliveryBodiesNulled = Number(this.db.prepare(`SELECT count(*) AS n FROM room_deliveries d
         WHERE d.created_at < ? AND d.state NOT IN (${ACTIVE})
@@ -3012,7 +3046,8 @@ export class RoomStore {
       mutableCounts.lifecycleRequestPayloadsRedacted = this.redactExpiredLifecycleRequestPayloads(cutoff, now);
       mutableCounts.lifecycleSegmentBodiesRedacted = this.redactExpiredLifecycleSegmentBodies(cutoff, now);
       if (mutableCounts.messageBodiesRedacted || mutableCounts.workPayloadsRedacted
-        || mutableCounts.lifecycleRequestPayloadsRedacted || mutableCounts.lifecycleSegmentBodiesRedacted) reasons.add("age");
+        || mutableCounts.lifecycleRequestPayloadsRedacted || mutableCounts.lifecycleSegmentBodiesRedacted
+        || mutableCounts.memorySummariesDeleted) reasons.add("age");
 
       this.verifyRetentionIntegrity(now);
       return Object.freeze({
@@ -3369,6 +3404,96 @@ export class RoomStore {
     return this.db.prepare(`SELECT id,speaker_type AS speakerType,speaker_id AS speakerId,
       account_key AS accountKey,target_id AS targetId,text,platform_id AS platformId,
       created_at AS createdAt,medium FROM room_messages WHERE id=?`).get(id) as unknown as RoomMessage | undefined;
+  }
+  /**
+   * The id of the `windowRows`-th newest row. Everything at or below it is outside the
+   * recent-chat window by row count alone, so it is outside every later window too.
+   */
+  memoryWindowBoundary(windowRows: number): number | undefined {
+    if (!Number.isSafeInteger(windowRows) || windowRows < 1 || windowRows > ROOM_HISTORY_PAGE_LIMIT) {
+      throw new Error("room-memory-window-invalid");
+    }
+    const row = this.db.prepare("SELECT id FROM room_messages ORDER BY id DESC LIMIT 1 OFFSET ?")
+      .get(windowRows - 1) as { id: number } | undefined;
+    return row ? Number(row.id) : undefined;
+  }
+  /**
+   * The oldest rows a compaction has not covered yet, in id order: `afterId < id < beforeId`.
+   * The upper bound is exclusive so the oldest row the window can still show is never in the
+   * summary too. Reading from the old end keeps the watermark moving forward without a gap.
+   */
+  memoryOverflowRows(afterId: number, beforeId: number, limit: number): RoomMessage[] {
+    if (!timestamp(afterId) || !timestamp(beforeId) || !Number.isSafeInteger(limit) || limit < 1
+      || limit > ROOM_HISTORY_PAGE_LIMIT) {
+      throw new Error("room-memory-overflow-invalid");
+    }
+    return this.db.prepare(`SELECT id,speaker_type AS speakerType,speaker_id AS speakerId,
+      account_key AS accountKey,target_id AS targetId,text,platform_id AS platformId,
+      created_at AS createdAt,medium FROM room_messages
+      WHERE id > ? AND id < ? ORDER BY id ASC LIMIT ?`)
+      .all(afterId, beforeId, limit) as unknown as RoomMessage[];
+  }
+  /** The one rolling summary, or undefined when nothing has been compacted yet. */
+  memorySummary(): RoomMemorySummary | undefined {
+    const row = this.db.prepare(`SELECT text, first_message_id AS firstMessageId, first_message_at AS firstMessageAt,
+      last_message_id AS lastMessageId, last_message_at AS lastMessageAt, messages, tokens,
+      created_at AS createdAt, updated_at AS updatedAt FROM room_memory_summaries WHERE id=1`).get();
+    if (!row) return undefined;
+    const summary = row as unknown as RoomMemorySummary;
+    return Object.freeze({ ...summary });
+  }
+  /** The row every later compaction starts after, or undefined when nothing was ever compacted. */
+  memoryCover(): RoomMemoryCover | undefined {
+    const row = this.db.prepare(`SELECT through_message_id AS throughMessageId,
+      through_message_at AS throughMessageAt, messages, updated_at AS updatedAt
+      FROM room_memory_covers WHERE id=1`).get();
+    if (!row) return undefined;
+    const cover = row as unknown as RoomMemoryCover;
+    return Object.freeze({ ...cover });
+  }
+  /**
+   * Replaces the one rolling summary and advances the watermark in the same transaction, so a
+   * row is summarized once: the cover only moves forward, and it outlives the summary body.
+   */
+  saveMemorySummary(summary: {
+    readonly text: string; readonly firstMessageId: number; readonly firstMessageAt: number;
+    readonly lastMessageId: number; readonly lastMessageAt: number; readonly messages: number; readonly tokens: number;
+  }, now: number): void {
+    if (!timestamp(now) || typeof summary.text !== "string" || !summary.text.trim() || summary.text.includes("\0")
+      || ![summary.firstMessageId, summary.firstMessageAt, summary.lastMessageId, summary.lastMessageAt,
+        summary.messages, summary.tokens].every(timestamp)
+      || summary.firstMessageId < 1 || summary.lastMessageId < summary.firstMessageId
+      || summary.lastMessageAt < summary.firstMessageAt) {
+      throw new Error("room-memory-summary-invalid");
+    }
+    const write = () => {
+      const cover = this.memoryCover();
+      // A cover that already reached past this batch means a newer compaction won the race.
+      if (cover && cover.throughMessageId >= summary.lastMessageId) throw new Error("room-memory-summary-stale");
+      this.db.prepare(`INSERT INTO room_memory_summaries
+        (id,text,first_message_id,first_message_at,last_message_id,last_message_at,messages,tokens,created_at,updated_at)
+        VALUES (1,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          first_message_id = min(room_memory_summaries.first_message_id, excluded.first_message_id),
+          first_message_at = min(room_memory_summaries.first_message_at, excluded.first_message_at),
+          last_message_id = excluded.last_message_id,
+          last_message_at = max(room_memory_summaries.last_message_at, excluded.last_message_at),
+          messages = room_memory_summaries.messages + excluded.messages,
+          tokens = excluded.tokens,
+          text = excluded.text,
+          updated_at = excluded.updated_at`)
+        .run(summary.text, summary.firstMessageId, summary.firstMessageAt, summary.lastMessageId,
+          summary.lastMessageAt, summary.messages, summary.tokens, now, now);
+      this.db.prepare(`INSERT INTO room_memory_covers (id,through_message_id,through_message_at,messages,updated_at)
+        VALUES (1,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          through_message_id = excluded.through_message_id,
+          through_message_at = max(room_memory_covers.through_message_at, excluded.through_message_at),
+          messages = room_memory_covers.messages + excluded.messages,
+          updated_at = excluded.updated_at`)
+        .run(summary.lastMessageId, summary.lastMessageAt, summary.messages, now);
+    };
+    if (this.db.isTransaction) write(); else this.transaction(write);
   }
   /** Read-only keyword search across active group messages, excluding redacted bodies and /room control commands. */
   searchHistory(options: RoomHistorySearchOptions): RoomHistorySearchHit[] {
