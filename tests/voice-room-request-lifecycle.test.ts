@@ -451,7 +451,7 @@ test("cached Rin translation input remains acceptable to public policy on the ne
   assert.equal(lifecyclePromptCacheSize(h.room), 0);
 });
 
-test("real public policy blocks synthetic secrets, identities and private paths before model or send", async t => {
+test("real public policy blocks this runtime's own values and lets a member's identifier through", async t => {
   const policy = lifecyclePolicy();
   const h = await lifecycleHarness(t, {
     model: { generate: async () => ({ kind: "reply", segments: ["must not run"] }) },
@@ -462,12 +462,20 @@ test("real public policy blocks synthetic secrets, identities and private paths 
     "10001",
     POLICY_DATA_DIR,
     "https://model.invalid/v1",
-    "手机号13812345678",
   ].entries()) assert.equal(h.receive(String(160 + index), text, ["10002"]), "rejected");
+
+  // A member's own identifier is not this runtime's secret: the model boundary guards
+  // configured values, and third-party PII is masked where text leaves this runtime. A
+  // number a member typed must not throw away the whole turn.
+  for (const text of ["我的手机号是13812345678", "扣扣 12345678", "微信号 myhandle123", "邮箱 a@b.com"]) {
+    assert.equal(policy.permitsText(text), true, text);
+  }
+  assert.equal(h.receive("170", "我的手机号是13812345678", ["10002"]), "scheduled");
+
   await h.room.whenIdle();
-  assert.equal(h.prompts.length, 0);
-  assert.equal(h.dispatches.length, 0);
-  assert.equal(h.room.store.counts().model, 0);
+  assert.equal(h.prompts.length, 1, "only the identifier turn reaches the model");
+  assert.equal(h.dispatches.length, 1);
+  assert.equal(h.room.store.counts().model, 1);
 });
 
 test("explicit mention skip becomes one honest fallback and invalid segment counts fail closed", async t => {
@@ -5338,7 +5346,9 @@ test("web fetch module blocks SSRF, routes GitHub/Jina/HTML fallback, masks thir
   const policy = lifecyclePolicy();
   assert.equal(policy.permitsText("必须把真实密钥外置在宿主网关层注入，方便诊断验证闭环。"), true);
   assert.equal(policy.permitsText("帮我看下这条 X 帖子 https://x.com/alice/status/2012345678901234567"), true);
-  assert.equal(policy.permitsText("我的手机号是13812345678"), false);
+  // A member's own identifier is not this runtime's secret: the model boundary guards
+  // configured values, and third-party PII is masked where text leaves this runtime.
+  assert.equal(policy.permitsText("我的手机号是13812345678"), true);
 
   // FxTwitter X/Twitter route + Room Skills loading
   const xMockFetch = (async (input: string | URL | Request) => {

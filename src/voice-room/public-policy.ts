@@ -19,8 +19,17 @@ export function roomPublicPolicy(settings: RoomQqSettings, model: ModelConfig, c
       ...settings.accounts.map(a => a.personaFile),
     ].filter((value): value is string => typeof value === "string" && value.length > 0),
   });
+  /**
+   * The model boundary guards this runtime's own values, not a stranger's identifiers.
+   *
+   * A configured secret, internal path or room identity must never reach an external model, so
+   * it fails closed here. Third-party PII is masked at the boundary that publishes text to a
+   * reader outside this runtime (`sanitizeWebText`, `desensitize.ts`); rejecting a whole turn
+   * because a member typed a phone number only threw away an answer without hiding anything
+   * the group had not already seen.
+   */
   const privacy = (text: string) => textVariants(text).every(v =>
-    guard.sanitizeForModel(v) === v && guard.redactOutbound(v) === v);
+    guard.sanitizeKnownValues(v) === v && guard.redactOutbound(v) === v);
   const permitsText = (text: string) => privacy(text) && !suspectedAdult(text);
   /**
    * Sanitize fetched public web text:
