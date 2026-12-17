@@ -426,10 +426,6 @@ export function selectRelevantMemories(options: SelectRelevantMemoriesOptions): 
   return Object.freeze(selected);
 }
 
-function isDigestMemoryEntry(entry: RoomMemoryEntry): boolean {
-  return Boolean(entry.tags?.includes("每日词卡") || entry.content.startsWith("今日词卡(") || entry.content.startsWith("今日词卡（"));
-}
-
 function formatShanghaiDate(ms: number): string {
   return new Date(ms + 8 * 3_600_000).toISOString().slice(0, 10);
 }
@@ -495,8 +491,6 @@ export function selectPromptMemories(options: SelectPromptMemoriesOptions): Sele
       if (!senderKey || entry.senderKey !== senderKey) continue;
       memberCandidates.push({ entry, overlap });
     } else if (entry.scope === "room") {
-      // Daily digest cards should only surface when the current question actually overlaps them.
-      if (isDigestMemoryEntry(entry) && overlap <= 0) continue;
       roomCandidates.push({ entry, overlap });
     }
   }

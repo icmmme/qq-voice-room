@@ -414,7 +414,6 @@ test("RoomDigestScheduler enforces 08:00 Asia/Shanghai, offline pending queue, r
     config,
     fallbackModelId: "primary-model",
     store,
-    memoryStore,
     now: () => fakeNow,
     canDeliver: () => peerOnline,
     generate: async ctx => {
@@ -449,10 +448,10 @@ test("RoomDigestScheduler enforces 08:00 Asia/Shanghai, offline pending queue, r
   assert.equal(deliveries.length, 1);
   assert.equal(store.getByDate("2026-12-07")?.status, "sent");
 
-  // Memory integration verified (RoomMemoryStore applies NFKC normalization)
+  // A digest is an external daily task with its own history store; it must not occupy
+  // the room memory pool that owner-recorded consensus depends on.
   const roomMemories = memoryStore.list({ scope: "room", now: fakeNow });
-  assert.equal(roomMemories.length, 1);
-  assert.ok(roomMemories[0]!.content.includes("今日词卡(2026-12-07"));
+  assert.equal(roomMemories.length, 0);
 
   // Repeated ticks or /now without force do not double-send
   await scheduler.tick();
@@ -658,7 +657,6 @@ test("DIGEST_AUTO_GENERATE=false skips scheduled generation while publishExterna
     config,
     fallbackModelId: "primary-model",
     store,
-    memoryStore,
     now: () => fakeNow,
     canDeliver: () => peerOnline,
     generate: async ctx => {
@@ -694,7 +692,7 @@ test("DIGEST_AUTO_GENERATE=false skips scheduled generation while publishExterna
   await scheduler.tick();
   assert.equal(deliveries.length, 1);
   assert.equal(store.getByDate("2026-12-08")?.status, "sent");
-  assert.equal(memoryStore.list({ scope: "room", now: fakeNow }).length, 1);
+  assert.equal(memoryStore.list({ scope: "room", now: fakeNow }).length, 0);
 
   // Duplicate external publish without force is skipped cleanly
   const dup = await scheduler.publishExternal(payload, [Buffer.from("pngA"), Buffer.from("pngB")]);

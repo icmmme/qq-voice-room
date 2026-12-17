@@ -318,7 +318,6 @@ export async function startRoomQq(settings: RoomQqSettings,
           ],
         });
       },
-      memoryStore,
       now: deps.now,
       checkIntervalMs: options.digestCheckIntervalMs,
       onNotice: deps.onDigestNotice,

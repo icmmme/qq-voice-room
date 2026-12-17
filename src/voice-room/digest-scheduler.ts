@@ -5,10 +5,8 @@ import type {
   DigestGenerationContext,
 } from "./digest-generator.js";
 import type { DigestHistoryEntry, DigestStore } from "./digest-store.js";
-import type { RoomMemoryStore } from "./memory.js";
 
 export const DEFAULT_DIGEST_CHECK_INTERVAL_MS = 60_000;
-export const DEFAULT_DIGEST_MEMORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface DigestNotice {
   readonly code: "generated" | "sent" | "failed" | "deferred-offline";
@@ -71,13 +69,6 @@ function formatTwoDigits(value: number): string {
   return String(value).padStart(2, "0");
 }
 
-function buildDigestMemorySummary(payload: DailyDigestPayload): string {
-  const [t1, t2] = payload.terms;
-  const full = `今日词卡（${payload.date}·${payload.themeTitle}）：${t1.termZh}（${t1.domain}，${t1.oneLiner}）；${t2.termZh}（${t2.domain}，${t2.oneLiner}）`;
-  const chars = [...full];
-  return chars.length <= 280 ? full : `${chars.slice(0, 279).join("")}…`;
-}
-
 export interface RoomDigestSchedulerOptions {
   readonly config: RoomDigestConfig;
   readonly fallbackModelId: string;
@@ -86,13 +77,12 @@ export interface RoomDigestSchedulerOptions {
   readonly renderCards: (payload: DailyDigestPayload) => Promise<readonly [Buffer, Buffer]>;
   readonly deliver: (payload: DailyDigestPayload, cards: readonly [Buffer, Buffer]) => Promise<void>;
   readonly canDeliver: () => boolean;
-  readonly memoryStore?: RoomMemoryStore;
   readonly now?: () => number;
   readonly checkIntervalMs?: number;
   readonly onNotice?: (notice: DigestNotice) => void;
 }
 
-/** Coordinates scheduled daily generation, offline queue persistence, delivery, and room memory integration. */
+/** Coordinates scheduled daily generation, offline queue persistence, and delivery. */
 export class RoomDigestScheduler {
   private readonly config: RoomDigestConfig;
   private readonly fallbackModelId: string;
@@ -101,7 +91,6 @@ export class RoomDigestScheduler {
   private readonly renderCards: RoomDigestSchedulerOptions["renderCards"];
   private readonly deliver: RoomDigestSchedulerOptions["deliver"];
   private readonly canDeliver: () => boolean;
-  private readonly memoryStore?: RoomMemoryStore;
   private readonly now: () => number;
   private readonly checkIntervalMs: number;
   private readonly onNotice: (notice: DigestNotice) => void;
@@ -119,7 +108,6 @@ export class RoomDigestScheduler {
     this.renderCards = options.renderCards;
     this.deliver = options.deliver;
     this.canDeliver = options.canDeliver;
-    this.memoryStore = options.memoryStore;
     this.now = options.now ?? Date.now;
     this.checkIntervalMs = options.checkIntervalMs ?? DEFAULT_DIGEST_CHECK_INTERVAL_MS;
     this.onNotice = options.onNotice ?? (() => {});
@@ -219,17 +207,6 @@ export class RoomDigestScheduler {
     }
     await this.deliver(entry.payload, cards);
     const sentEntry = this.store.markSent(entry.date, this.now()) ?? entry;
-    this.memoryStore?.remember({
-      scope: "room",
-      content: buildDigestMemorySummary(entry.payload),
-      tags: [
-        "每日词卡",
-        entry.payload.terms[0].termZh,
-        entry.payload.terms[1].termZh,
-      ],
-      ttlMs: DEFAULT_DIGEST_MEMORY_TTL_MS,
-      now: this.now(),
-    });
     this.emitNotice({
       code: "sent",
       date: entry.date,

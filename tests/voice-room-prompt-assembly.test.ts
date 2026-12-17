@@ -49,7 +49,7 @@ function makeRoomInput(
   };
 }
 
-test("selectPromptMemories preserves asker cold-start profile even when daily digests are newer", () => {
+test("selectPromptMemories preserves asker cold-start profile even when room facts are newer", () => {
   const dir = mkdtempSync(join(tmpdir(), "qq-profile-recall-"));
   const baseNow = Date.parse("2026-12-15T04:00:00Z");
   const store = new RoomMemoryStore(dir, { now: () => baseNow });
@@ -77,12 +77,12 @@ test("selectPromptMemories preserves asker cold-start profile even when daily di
       now: baseNow - 1000,
     });
 
-    // Much newer daily digest cards and unrelated room memories
+    // Much newer unrelated room memories, plus one owner-pinned consensus
     for (let i = 1; i <= 5; i++) {
       store.remember({
         scope: "room",
-        content: `今日词卡(2026-12-1${i}·词条${i}): Singleflight 请求合并与 180° 轴线规则`,
-        tags: ["每日词卡", "Singleflight"],
+        content: `群内闲聊记录${i}：有人提到 Singleflight 请求合并与 180° 轴线规则`,
+        tags: ["闲聊"],
         now: baseNow - (6 - i) * 3_600_000,
       });
     }
@@ -93,7 +93,7 @@ test("selectPromptMemories preserves asker cold-start profile even when daily di
       now: baseNow - 10 * 86_400_000,
     });
 
-    // Cold-start query: zero keyword overlap with member profile or daily digest
+    // Cold-start query: zero keyword overlap with member profile or room facts
     const coldSelected = selectPromptMemories({
       entries: store.list({ now: baseNow }),
       queryText: "看看skydive",
@@ -102,17 +102,20 @@ test("selectPromptMemories preserves asker cold-start profile even when daily di
     });
     assert.equal(coldSelected.memberProfile.length, 2);
     assert.ok(coldSelected.memberProfile.every(e => e.senderKey === "u-asker"));
+    // Room facts are owner-recorded consensus, so a cold-start turn still carries the newest
+    // few; what must not happen is a room fact displacing the asker's own profile.
+    assert.ok(coldSelected.roomContext.every(e => e.scope === "room"));
     assert.equal(
-      coldSelected.roomContext.some(e => e.content.startsWith("今日词卡")),
-      false,
-      "unrelated daily digests must not pollute cold-start turns",
+      coldSelected.roomContext.some(e => e.pinned && e.content.includes("群内固定置顶共识")),
+      true,
+      "a pinned consensus leads the room block",
     );
     assert.equal(
       coldSelected.roomContext.some(e => e.pinned && e.content.includes("群内固定置顶共识")),
       true,
     );
 
-    // Query mentioning Singleflight brings in matching digest card without displacing member profile
+    // A query that matches a room fact brings it in without displacing the member profile
     const warmSelected = selectPromptMemories({
       entries: store.list({ now: baseNow }),
       queryText: "刚才词卡里的 Singleflight 是啥",
