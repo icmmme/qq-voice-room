@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { checkRoomConfig } from "../src/voice-room/config.js";
+import { ROOM_HISTORY_MAX_ROWS, roomHistoryWindowRows } from "../src/voice-room/context.js";
 import {
   buildMemoryCompactPrompt,
   compactedSummaryText,
@@ -271,6 +272,16 @@ test("saveMemorySummary refuses a malformed row and a batch an earlier compactio
   assert.throws(() => store.saveMemorySummary({ ...good, firstMessageId: 1, lastMessageId: 1 }, base + 1000), /room-memory-summary-stale/);
   assert.equal(store.memorySummary()?.text, "一份摘要");
   assert.equal(store.memoryCover()?.messages, 2, "a refused write changes nothing");
+});
+
+test("selection and compaction read the same window, so no row is left out of both", () => {
+  // The default window: the row cap, whatever the configured history limit is.
+  assert.equal(roomHistoryWindowRows({ maxHistory: 80 }), ROOM_HISTORY_MAX_ROWS);
+  assert.equal(roomHistoryWindowRows({ maxHistory: 25 }), ROOM_HISTORY_MAX_ROWS);
+  // A smaller configured limit narrows both, so rows between the two boundaries cannot
+  // end up neither shown nor summarized.
+  assert.equal(roomHistoryWindowRows({ maxHistory: 10 }), 10);
+  assert.equal(roomHistoryWindowRows({ maxHistory: 1 }), 1);
 });
 
 test("the summary rides in the user message, never in the system prompt, and sits before the window", () => {

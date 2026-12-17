@@ -17,6 +17,15 @@ export const ROOM_HISTORY_MAX_ROWS = 25;
  */
 export const ROOM_HISTORY_OMISSION_RESERVE_TOKENS = 48;
 
+/**
+ * How many rows the recent-chat window may hold. Selection and compaction must agree on
+ * this: a row outside the window but inside the compaction boundary would never be shown
+ * and never be summarized either.
+ */
+export function roomHistoryWindowRows(limits: Pick<RoomLimits, "maxHistory">): number {
+  return Math.max(1, Math.min(limits.maxHistory, ROOM_HISTORY_MAX_ROWS));
+}
+
 export interface WebEvidenceItem {
   readonly kind: "page" | "github" | "search";
   readonly url?: string;
@@ -346,7 +355,9 @@ export function buildRoomPromptFromPages(character: RoomCharacter, persona: stri
   if (typeof persona !== "string" || !persona.trim() || persona.includes("\0")
     || Buffer.byteLength(persona, "utf8") > 64 * 1024) throw new Error("room-persona-invalid");
   const systemPrompt = roomSystemPrompt(character, persona);
-  const maxHistoryRows = Math.max(1, Math.min(limits.maxHistory, options.maxHistoryRows ?? ROOM_HISTORY_MAX_ROWS));
+  const maxHistoryRows = options.maxHistoryRows === undefined
+    ? roomHistoryWindowRows(limits)
+    : Math.max(1, Math.min(limits.maxHistory, options.maxHistoryRows));
   const historyGapMs = options.historyGapMs ?? ROOM_HISTORY_ZOMBIE_GAP_MS;
   const selection = selectHistoryForPrompt({
     requiredHistory: target,

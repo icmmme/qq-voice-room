@@ -16,7 +16,7 @@ import type { RoomImageFetcher } from "./image.js";
 import { shouldDeliverAsForwardCard } from "./delivery-policy.js";
 import { userNotice } from "./user-notice.js";
 import { formatMemorySummary, parseMemoryCommand, RoomMemoryStore } from "./memory.js";
-import { ROOM_HISTORY_MAX_ROWS } from "./context.js";
+import { roomHistoryWindowRows } from "./context.js";
 import {
   RoomMemoryDistiller,
   type MemoryDistillGenerator,
@@ -279,14 +279,15 @@ export async function startRoomQq(settings: RoomQqSettings,
     });
   }
   if (workerSelected && deps.compactMemory) {
-    // The window the prompt selects is the one compaction overflows from: rows older than
-    // `ROOM_HISTORY_MAX_ROWS` are never shown again, so they are what the summary is for.
+    // The window the prompt selects is the one compaction overflows from, so both read the
+    // same number: a row outside one boundary but inside the other would never be shown and
+    // never be summarized either.
     memoryCompactor = new RoomMemoryCompactor({
       store: room.store,
       generate: deps.compactMemory,
       permitsText: deps.permitsText,
       now: deps.now,
-      windowRows: ROOM_HISTORY_MAX_ROWS,
+      windowRows: roomHistoryWindowRows(config.limits),
       ...(deps.onMemoryCompacted ? { onCompacted: deps.onMemoryCompacted } : {}),
     });
   }
