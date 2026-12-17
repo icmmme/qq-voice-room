@@ -14,6 +14,7 @@ import type { RoomAmbientPlanner } from "./participation-planner.js";
 import type { RoomWebToolkit } from "./web.js";
 import type { RoomImageFetcher } from "./image.js";
 import { shouldDeliverAsForwardCard } from "./delivery-policy.js";
+import { userNotice } from "./user-notice.js";
 import { formatMemorySummary, parseMemoryCommand, RoomMemoryStore } from "./memory.js";
 import {
   RoomMemoryDistiller,
@@ -601,7 +602,9 @@ export async function startRoomQq(settings: RoomQqSettings,
             } else if (result.kind === "worker_not_ready" || result.kind === "generated_pending") {
               void acknowledge(accountKey, `今日（${result.date}）词卡已生成并暂存，待账号恢复在线后自动发送。`, false);
             } else if (result.kind === "failed") {
-              void acknowledge(accountKey, `今日词卡生成失败：${result.reason}`, false);
+              // The stored reason is a raw error message that can carry model output, so the
+              // group only ever sees the fixed text for this failure.
+              void acknowledge(accountKey, userNotice("digest_failed"), false);
             }
           });
           return;
