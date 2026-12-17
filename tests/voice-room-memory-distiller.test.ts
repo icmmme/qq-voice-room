@@ -307,3 +307,51 @@ test("VoiceRoom lifecycle idle activity triggers distillation and stops cleanly 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the distiller stops at its daily call budget and gets a fresh one the next day", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "qq-distill-budget-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const store = new RoomStore(join(dir, "room.sqlite"), checkRoomConfig(makeRoomConfig()), { lifecycle: "connection" });
+  const memoryStore = new RoomMemoryStore(dir, { now: () => now });
+
+  let now = Date.parse("2026-12-06T12:00:00Z");
+  const baseTs = now - 60_000;
+  store.appendUser(makeRoomInput("b1", "我平时后端只用 Go", [], "20001"), baseTs);
+  store.appendUser(makeRoomInput("b2", "数据库用 PostgreSQL", [], "20001"), baseTs + 1000);
+
+  let genCalls = 0;
+  const distiller = new RoomMemoryDistiller({
+    dataDir: dir,
+    store,
+    memoryStore,
+    now: () => now,
+    minMessages: 1,
+    cooldownMs: 0,
+    maxRunsPerDay: 2,
+    generate: async () => {
+      genCalls++;
+      return JSON.stringify({ memories: [{ scope: "member", speaker: "M1", content: `第 ${genCalls} 次提炼的后端偏好`, tags: ["Go"] }] });
+    },
+  });
+
+  const first = await distiller.distillNow({ force: true });
+  assert.ok(first, "the first run of the day is allowed");
+  // New rows so the next run has something to read; the budget, not the input, must stop it.
+  store.appendUser(makeRoomInput("b3", "缓存用 Redis", [], "20001"), now + 1000);
+  const second = await distiller.distillNow({ force: true });
+  assert.ok(second, "the second run is still within budget");
+  assert.equal(genCalls, 2);
+
+  store.appendUser(makeRoomInput("b4", "队列用 Kafka", [], "20001"), now + 2000);
+  const third = await distiller.distillNow({ force: true });
+  assert.equal(third, null, "the daily budget refuses a third run");
+  assert.equal(genCalls, 2, "no model call is spent past the budget");
+
+  // The budget is counted per store day, so the next day starts fresh.
+  now += 86_400_000;
+  const nextDay = await distiller.distillNow({ force: true });
+  assert.ok(nextDay, "a new day gets a fresh budget");
+  assert.equal(genCalls, 3);
+  // Close before the cleanup hook runs: Windows refuses to remove a directory holding an open SQLite handle.
+  store.close();
+});

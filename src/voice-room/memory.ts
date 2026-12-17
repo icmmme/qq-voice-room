@@ -76,7 +76,7 @@ export interface RememberMemoryInput {
 
 export type RememberMemoryResult =
   | { readonly ok: true; readonly action: "created" | "updated"; readonly entry: RoomMemoryEntry }
-  | { readonly ok: false; readonly reason: "privacy-rejected" | "invalid-input" | "invalid-sender-key" };
+  | { readonly ok: false; readonly reason: "privacy-rejected" | "invalid-input" | "invalid-sender-key" | "capacity" };
 
 export interface ListMemoryOptions {
   readonly scope?: RoomMemoryScope;
@@ -724,49 +724,6 @@ export class RoomMemoryStore {
     return this.entries.length !== before;
   }
 
-  private evictToCap(): void {
-    while (this.entries.length > this.maxEntries) {
-      let victimIndex = -1;
-      for (let i = 0; i < this.entries.length; i += 1) {
-        const candidate = this.entries[i]!;
-        if (candidate.pinned) continue;
-        if (victimIndex === -1) {
-          victimIndex = i;
-          continue;
-        }
-        const currentVictim = this.entries[victimIndex]!;
-        if (
-          candidate.updatedAt < currentVictim.updatedAt
-          || (candidate.updatedAt === currentVictim.updatedAt && candidate.createdAt < currentVictim.createdAt)
-        ) {
-          victimIndex = i;
-        }
-      }
-      if (victimIndex === -1) {
-        // All entries are pinned; evict the oldest updated entry to enforce hard cap.
-        for (let i = 0; i < this.entries.length; i += 1) {
-          const candidate = this.entries[i]!;
-          if (victimIndex === -1) {
-            victimIndex = i;
-            continue;
-          }
-          const currentVictim = this.entries[victimIndex]!;
-          if (
-            candidate.updatedAt < currentVictim.updatedAt
-            || (candidate.updatedAt === currentVictim.updatedAt && candidate.createdAt < currentVictim.createdAt)
-          ) {
-            victimIndex = i;
-          }
-        }
-      }
-      if (victimIndex >= 0) {
-        this.entries.splice(victimIndex, 1);
-      } else {
-        break;
-      }
-    }
-  }
-
   /** Saves or deduplicates/upserts a scoped memory entry with fail-closed privacy gating. */
   remember(input: RememberMemoryInput): RememberMemoryResult {
     if (input.scope !== "room" && input.scope !== "member") {
@@ -841,6 +798,12 @@ export class RoomMemoryStore {
     }
 
     const pinned = input.pinned === true;
+    // A full pool refuses a new entry instead of dropping the oldest one: the oldest may
+    // still be true, and only the writer knows which fact it replaced. An update to an
+    // existing entry is unaffected, so the pool still changes through update/expire.
+    if (this.entries.length >= this.maxEntries) {
+      return Object.freeze({ ok: false, reason: "capacity" });
+    }
     const created = freezeEntry({
       id: this.nextId(),
       scope: input.scope,
@@ -854,7 +817,6 @@ export class RoomMemoryStore {
     });
 
     this.entries.push(created);
-    this.evictToCap();
     this.persist();
     return Object.freeze({ ok: true, action: "created", entry: created });
   }

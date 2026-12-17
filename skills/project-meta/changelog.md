@@ -1,6 +1,8 @@
 # VoiceRoom 更新日志
 
 ## 2026-12-17
+- 记忆池满容量改为拒绝新增：原先 `remember()` 先写入再淘汰最旧未置顶条目，被淘汰的可能仍然成立，只有写入方知道它替换了哪条事实。现在满容量返回 `reason: "capacity"`，靠 `update`/`expire` 原地演进；`evictToCap()` 随之删除。蒸馏提示词同步说明「满了优先改写或作废旧条目」。
+- 蒸馏新增每日调用上限（默认 60 次/天，计入游标 `day`/`runsToday`，重启不会重置额度）：原先只有 15 分钟冷却，持续活跃的群一天可蒸馏近百次、约 23 万输入 token，无成本闸门。
 - 每日词卡不再写入长期记忆：词卡是外置每日任务，已有 `digest-history.json` 记录历史，此前每次发送成功都会往群记忆池写一条 7 天 TTL 的条目（最多 7 条），而群记忆注入只取 3 条，会把房主 `/room remember` 手动约定的群共识挤掉。移除后 `digest-scheduler.ts` 不再依赖 `RoomMemoryStore`，`memory.ts` 的词卡门控（零命中不选）一并删除，群记忆按「命中优先 → 置顶 → 时间」取前几条。
 - 脱敏规则统一到一处：`privacy.ts` 不再自带 PII 正则，其身份证、银行卡（Luhn 校验）、街道地址与手机号规则迁入 `redaction.ts`，`sanitizeForModel()` / `containsPii()` 改为委托 `desensitizeText()` / `looksPrivate()`。`privacy.ts` 只保留它独有的已知值保护（含 base64/hex/URL 编码变体）、system prompt 复述检测与注入意图识别。`desensitize.ts` 新增 `maskPrivateByKind()` 接线，结构化标识符按类别打标签（`[身份证]`/`[银行卡]`/`[地址]`），不再被当成普通数字串。
 - 修正数字串误判：裸 `digit_run` 无法区分手机号与 SVG 坐标列表（`138 0013 8000` 与 `120 80 160` 位数相近），新增专门的 `phone` 规则承接手机号，`digit_run` 只处理无分隔符的裸数字串；身份证/银行卡分隔符收紧为最多一个，避免逗号加空格的坐标被当成 18 位证件号。

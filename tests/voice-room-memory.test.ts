@@ -97,7 +97,7 @@ test("RoomMemoryStore CRUD, scoped isolation, pinning, and reload persistence", 
   assert.equal(forgetByKeyword.remaining, 0);
 });
 
-test("RoomMemoryStore deduplicates/upserts, expires TTL entries, and enforces maxEntries cap", t => {
+test("RoomMemoryStore deduplicates/upserts, refuses a full pool, and expires TTL entries", t => {
   const dir = makeTempDir(t);
   let clock = 1_000_000;
   const store = new RoomMemoryStore(dir, {
@@ -132,18 +132,29 @@ test("RoomMemoryStore deduplicates/upserts, expires TTL entries, and enforces ma
   assert.equal(dup.entry.expiresAt, null);
   assert.equal(store.list().length, 1);
 
-  // Fill up to maxEntries = 3 and add a 4th; oldest non-pinned entry should be evicted, pinned kept.
+  // Fill up to maxEntries = 3 (one entry is already there); a 4th is refused rather than
+  // dropping the oldest entry, which may still be true. Updating still works at capacity.
   clock += 100;
   store.remember({ scope: "room", content: "临时梗一", pinned: false });
   clock += 100;
-  store.remember({ scope: "room", content: "临时梗二", pinned: false });
+  const second = store.remember({ scope: "room", content: "临时梗二", pinned: false });
+  assert.equal(second.ok, true, "the second entry fills the pool");
   clock += 100;
-  store.remember({ scope: "room", content: "临时梗三", pinned: false });
+  const full = store.remember({ scope: "room", content: "临时梗三", pinned: false });
+  assert.equal(full.ok, false, "a full pool refuses a new entry");
+  assert.equal(full.ok ? undefined : full.reason, "capacity");
 
   const listed = store.list();
   assert.equal(listed.length, 3);
-  assert.ok(listed.some(item => item.id === first.entry.id), "pinned entry should survive eviction");
-  assert.ok(!listed.some(item => item.content === "临时梗一"), "oldest non-pinned entry should be evicted");
+  assert.ok(listed.some(item => item.id === first.entry.id), "nothing is evicted at capacity");
+  assert.equal(store.list().length, 3, "the pool is unchanged by a refused write");
+  assert.ok(store.list().some(item => item.content === "临时梗一"), "the oldest entry survives");
+
+  // An update is found by canonical content, so the same text with new tags updates in place.
+  const stillUpdates = store.remember({ scope: "room", content: "临时梗一", tags: ["已复核"], pinned: false });
+  assert.equal(stillUpdates.ok, true, "an update at capacity is unaffected");
+  assert.equal(stillUpdates.ok ? stillUpdates.action : undefined, "updated");
+  assert.equal(store.list().length, 3, "an update does not grow the pool");
 
   // TTL expiry drops non-pinned entries while keeping pinned entries across reload.
   clock += 20_000;

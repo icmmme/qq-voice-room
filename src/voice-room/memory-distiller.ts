@@ -27,6 +27,8 @@ export const DEFAULT_DISTILL_IDLE_MS = 5 * 60 * 1000;
 export const DEFAULT_DISTILL_COOLDOWN_MS = 15 * 60 * 1000;
 export const DEFAULT_DISTILL_BATCH_LIMIT = 40;
 export const DEFAULT_DISTILL_MAX_MEMORIES_PER_BATCH = 4;
+/** Model calls per store day, so a group that never goes quiet cannot distill without bound. */
+export const DEFAULT_DISTILL_MAX_RUNS_PER_DAY = 60;
 export const DEFAULT_MEMBER_PROFILE_TTL_MS = 45 * 24 * 60 * 60 * 1000;
 
 const RETENTION_BODY_REDACTED = "[redacted:retention]";
@@ -78,6 +80,8 @@ export interface RoomMemoryDistillerOptions {
   readonly idleMs?: number;
   readonly cooldownMs?: number;
   readonly batchLimit?: number;
+  /** Model calls per store day. A busy group would otherwise distill on every cooldown. */
+  readonly maxRunsPerDay?: number;
   readonly onDistilled?: (result: MemoryDistillResult) => void;
 }
 
@@ -85,6 +89,10 @@ interface DistillCursor {
   readonly version: 1;
   readonly lastMessageId: number;
   readonly lastDistilledAt: number;
+  /** Store day of `runsToday`, so a restart does not reset the daily call budget. */
+  readonly day?: string;
+  /** Model calls already spent on `day`. */
+  readonly runsToday?: number;
 }
 
 const DISTILL_SYSTEM_PROMPT = `你是群友个人长期画像提炼器，只从下面脱敏后的 QQ 群聊片段中提取“跨天仍然成立、未来对话能帮机器人理解该提问者背景与回答深浅”的成员个人长期事实，输出严格 JSON。
@@ -97,6 +105,7 @@ const DISTILL_SYSTEM_PROMPT = `你是群友个人长期画像提炼器，只从�
 - 已有条目表达同一位成员的同一件事但需要合并、修正或补充时，放到 "updates": [{"id":"mem-xxxxxxxx","content":"更新后的一句话","tags":["标签"]}]，不要重复新增；
 - 已有成员短期近况已经过期或不再成立时，放到 "expires": ["mem-xxxxxxxx"]；
 - 只有确实全新的成员长期事实才放进 "memories"。
+- 记忆池有容量上限：新增会被拒绝而不是挤掉旧条目。当已有条目已经覆盖得差不多时，优先用 "updates" 改写或用 "expires" 作废过时条目来腾位置，不要为了记新的而留下互相矛盾的旧条目。
 
 严格忽略以下内容（绝对不要写入）：
 - 机器人自身的架构、模型配置、功能清单、版本号、底层代码或运行机制描述（这些由实时工具提供，不由记忆总结）；
@@ -319,10 +328,16 @@ function readCursor(filePath: string): DistillCursor {
       && typeof parsed.lastMessageId === "number" && Number.isSafeInteger(parsed.lastMessageId) && parsed.lastMessageId >= 0
       && typeof parsed.lastDistilledAt === "number" && Number.isSafeInteger(parsed.lastDistilledAt) && parsed.lastDistilledAt >= 0
     ) {
+      // The daily budget fields are optional: a cursor written before they existed counts as a fresh day.
+      const day = typeof parsed.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(parsed.day) ? parsed.day : undefined;
+      const runsToday = typeof parsed.runsToday === "number" && Number.isSafeInteger(parsed.runsToday) && parsed.runsToday >= 0
+        ? parsed.runsToday : undefined;
       return {
         version: 1,
         lastMessageId: parsed.lastMessageId,
         lastDistilledAt: parsed.lastDistilledAt,
+        ...(day !== undefined ? { day } : {}),
+        ...(runsToday !== undefined ? { runsToday } : {}),
       };
     }
   } catch {
@@ -364,6 +379,7 @@ export class RoomMemoryDistiller {
   private readonly idleMs: number;
   private readonly cooldownMs: number;
   private readonly batchLimit: number;
+  private readonly maxRunsPerDay: number;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private activeController: AbortController | undefined;
   private inFlight: Promise<MemoryDistillResult | null> | undefined;
@@ -376,6 +392,7 @@ export class RoomMemoryDistiller {
     this.idleMs = Math.max(10, options.idleMs ?? DEFAULT_DISTILL_IDLE_MS);
     this.cooldownMs = Math.max(0, options.cooldownMs ?? DEFAULT_DISTILL_COOLDOWN_MS);
     this.batchLimit = Math.max(this.minMessages, Math.min(200, options.batchLimit ?? DEFAULT_DISTILL_BATCH_LIMIT));
+    this.maxRunsPerDay = Math.max(1, options.maxRunsPerDay ?? DEFAULT_DISTILL_MAX_RUNS_PER_DAY);
   }
 
   notifyActivity(_nowMs?: number): void {
@@ -414,6 +431,12 @@ export class RoomMemoryDistiller {
     if (!force && cursor.lastDistilledAt > 0 && now - cursor.lastDistilledAt < this.cooldownMs) {
       return null;
     }
+    // A group that never goes quiet would otherwise distill on every cooldown; the daily
+    // budget is counted in the cursor so a restart does not hand back a fresh allowance.
+    const day = new Date(now).toISOString().slice(0, 10);
+    const runsToday = cursor.day === day ? (cursor.runsToday ?? 0) : 0;
+    if (runsToday >= this.maxRunsPerDay) return null;
+    const spent = { day, runsToday: runsToday + 1 };
 
     const recent = this.options.store.historyPage(this.batchLimit);
     const newMessages = recent.filter(row => row.id > cursor.lastMessageId);
@@ -425,7 +448,7 @@ export class RoomMemoryDistiller {
     const existingEntries = this.options.memoryStore.list({ now });
     const built = buildMemoryDistillPrompt(newMessages, this.options.permitsText, existingEntries);
     if (built.eligibleCount === 0) {
-      writeCursorAtomic(this.cursorPath, { version: 1, lastMessageId: maxId, lastDistilledAt: now });
+      writeCursorAtomic(this.cursorPath, { version: 1, lastMessageId: maxId, lastDistilledAt: now, ...spent });
       return {
         scanned: newMessages.length,
         savedRoom: 0,
@@ -492,7 +515,7 @@ export class RoomMemoryDistiller {
       }
     }
 
-    writeCursorAtomic(this.cursorPath, { version: 1, lastMessageId: maxId, lastDistilledAt: now });
+    writeCursorAtomic(this.cursorPath, { version: 1, lastMessageId: maxId, lastDistilledAt: now, ...spent });
     const result: MemoryDistillResult = {
       scanned: newMessages.length,
       savedRoom,
