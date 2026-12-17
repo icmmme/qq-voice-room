@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 export type RoomProjectInfoSection = "summary" | "design" | "updates" | "models";
 
-export const ROOM_PROJECT_REPO = "github.com/icmmme/qq-voice-room";
+export const ROOM_PROJECT_REPO = "github.com/icmmme/qqbot";
 export const ROOM_PROJECT_REPO_URL = `https://${ROOM_PROJECT_REPO}`;
 
 export interface RoomProjectModelSnapshot {
@@ -259,7 +259,7 @@ export function createRoomProjectInfoToolkit(options: CreateRoomProjectInfoOptio
 
     const latestNote = extractLatestUpdateHeadline(changelog, manifest.recentCommits);
     const line1 = clipText(
-      `项目：VoiceRoom（唯一仓库：${ROOM_PROJECT_REPO}；持续实时更新；版本 ${manifest.releaseId}${latestNote ? `；最新更新：${latestNote}` : ""}）`,
+      `项目：QQBot（唯一仓库：${ROOM_PROJECT_REPO}；持续实时更新；版本 ${manifest.releaseId}${latestNote ? `；最新更新：${latestNote}` : ""}）`,
       165,
     );
     const line2 = clipText(

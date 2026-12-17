@@ -2,7 +2,7 @@
 name: ops-deploy
 description: >-
   Live status query pointers, authorization redlines, network binding boundaries, and resilience
-  rules for qq-voice-room. Read before checking live state, configuring NapCat/QR portal, or deploying.
+  rules for QQBot. Read before checking live state, configuring NapCat/QR portal, or deploying.
 ---
 
 # Ops & Deploy

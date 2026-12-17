@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Atomic release deployer and rollback helper for qq-voice-room on Linux VPS.
+# Atomic release deployer and rollback helper for QQBot on Linux VPS.
 # Invoked over SSH via `bash -s -- <deploy|rollback> ...`.
 set -euo pipefail
 

@@ -708,7 +708,7 @@ function buildTermCardVNode(
             color: "#A8A29E",
           },
         },
-        `VoiceRoom 每日技术词卡 · ${payload.date}`,
+        `QQBot 每日技术词卡 · ${payload.date}`,
       ),
       h(
         "span",

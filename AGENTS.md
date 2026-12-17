@@ -1,4 +1,4 @@
-# qq-voice-room — Repository Harness
+# QQBot — Repository Harness
 
 ## Truth Hierarchy
 

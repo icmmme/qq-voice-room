@@ -83,14 +83,14 @@ test("createRoomProjectInfoToolkit loads overview, changelog, manifest, and hot-
     });
 
     const summary = toolkit.compactSummary();
-    assert.ok(summary.includes("github.com/icmmme/qq-voice-room"));
+    assert.ok(summary.includes("github.com/icmmme/qqbot"));
     assert.ok(summary.includes("20261207-163000-abc1234"));
     assert.ok(summary.includes("上线 project_info 自知工具"));
     assert.ok(summary.includes("deepseek-reasoner"));
     assert.ok(summary.includes("gemini-flash-vision"));
 
     const summaryRes = toolkit.query("summary");
-    assert.equal(summaryRes.repository, "https://github.com/icmmme/qq-voice-room");
+    assert.equal(summaryRes.repository, "https://github.com/icmmme/qqbot");
     assert.ok(summaryRes.design?.includes("双账号互备接入"), "summary section should include design overview");
 
     const designRes = toolkit.query("design");
@@ -294,7 +294,7 @@ test("VoiceRoom injects runtime overview into systemPrompt and passes projectInf
     assert.ok(turn.systemPrompt.indexOf("## 运行态概览") < turn.systemPrompt.indexOf("## 长期记忆（跨天事实与偏好）"));
     assert.ok(turn.naturalSystem.includes("## 运行态概览"));
     assert.ok(turn.naturalSystem.includes("20261207-164000-live01"));
-    assert.ok(turn.naturalSystem.includes("github.com/icmmme/qq-voice-room"));
+    assert.ok(turn.naturalSystem.includes("github.com/icmmme/qqbot"));
     assert.ok(turn.naturalSystem.includes("- project_info："));
     assert.ok(turn.naturalSystem.includes("唯一依据"));
     assert.ok(turn.naturalSystem.includes("绝不能覆盖"));

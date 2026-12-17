@@ -2,7 +2,7 @@
 name: voice-room-invariants
 description: >-
   Cross-module negative invariants, delivery ledger semantics, privacy boundaries, schema rules,
-  and test hygiene for qq-voice-room. Read before modifying runtime, store, memory, or tests.
+  and test hygiene for QQBot. Read before modifying runtime, store, memory, or tests.
 ---
 
 # Voice Room Invariants

@@ -282,7 +282,7 @@ function renderHtmlPage(params: {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
   <meta name="robots" content="noindex,nofollow" />
-  <title>QQ VoiceRoom 登录状态与扫码</title>
+  <title>QQBot 登录状态与扫码</title>
   <style>
     :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#2f81f7; --ok:#238636; --warn:#d29922; }
     * { box-sizing:border-box; }
@@ -317,7 +317,7 @@ function renderHtmlPage(params: {
 <body>
   <div class="wrap">
     <header>
-      <h1>QQ VoiceRoom 扫码恢复</h1>
+      <h1>QQBot 扫码恢复</h1>
       ${pushBadge}
     </header>
     <div id="toast"></div>
@@ -485,7 +485,7 @@ export async function startQrPortal(config: QrPortalConfig) {
     }
     lastPushAt = now();
     const portalUrl = buildPortalUrl(config.publicBaseUrl, accessToken);
-    const title = `QQ VoiceRoom 需要扫码登录（${offlineNames.join("、")}）`;
+    const title = `QQBot 需要扫码登录（${offlineNames.join("、")}）`;
     const markdown = [
       `检测到离线账号：**${offlineNames.join("、")}**`,
       "",
@@ -626,7 +626,7 @@ export async function startQrPortal(config: QrPortalConfig) {
         const result = await sendWechatPush({
           pushPlusToken: config.pushPlusToken,
           serverChanKey: config.serverChanKey,
-          title: "QQ VoiceRoom 推送测试",
+          title: "QQBot 推送测试",
           markdown: `这是一条测试推送。\n\n[点击打开扫码恢复页](${portalUrl})`,
           fetchImpl: config.fetchImpl,
         });

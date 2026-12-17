@@ -309,7 +309,7 @@ test("prepareNaturalRoomPrompt supports dynamic tool contract pruning and Entert
       "傲娇毒舌二次元看板娘，说话带点日语口癖。",
       "",
       "## 运行态概览",
-      "项目：VoiceRoom（版本 live-test）",
+      "项目：QQBot（版本 live-test）",
     ].join("\n"),
     messages: [{
       role: "user",
@@ -338,7 +338,7 @@ test("prepareNaturalRoomPrompt supports dynamic tool contract pruning and Entert
     hasProjectInfo: false,
     entertainmentMode: false,
   });
-  assert.ok(mainOffline.systemPrompt.includes("## 运行态概览\n项目：VoiceRoom（版本 live-test）"));
+  assert.ok(mainOffline.systemPrompt.includes("## 运行态概览\n项目：QQBot（版本 live-test）"));
   assert.ok(mainOffline.systemPrompt.includes("本轮无可用工具（离线模式）"));
   assert.equal(mainOffline.systemPrompt.includes("- web_search："), false);
   assert.equal(mainOffline.systemPrompt.includes("傲娇毒舌二次元看板娘"), false);

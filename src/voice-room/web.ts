@@ -324,7 +324,7 @@ async function fetchGithubTarget(target: ParsedGithubTarget, options: RoomWebCon
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "qq-voice-room",
+    "User-Agent": "qqbot",
     ...(options.githubToken ? { Authorization: `Bearer ${options.githubToken}` } : {}),
   };
   const getAnyJson = async (endpoint: string): Promise<unknown> => {
@@ -441,7 +441,7 @@ async function fetchXTarget(target: ParsedXTarget, options: RoomWebConfig,
   signal: AbortSignal): Promise<{ title: string; content: string } | null> {
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const res = await fetchFn(`https://api.fxtwitter.com/${target.user}/status/${target.id}`, {
-    headers: { Accept: "application/json", "User-Agent": "qq-voice-room/1.0" },
+    headers: { Accept: "application/json", "User-Agent": "qqbot/1.0" },
     signal,
   });
   if (!res.ok) return null;
@@ -578,7 +578,7 @@ export async function fetchPublicUrl(rawUrl: string, options: RoomWebFetchOption
           redirect: "follow",
           headers: {
             Accept: "text/markdown, text/html, text/plain;q=0.9, */*;q=0.1",
-            "User-Agent": "Mozilla/5.0 (compatible; qq-voice-room/1.0)",
+            "User-Agent": "Mozilla/5.0 (compatible; qqbot/1.0)",
           },
           signal,
         });

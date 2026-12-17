@@ -170,7 +170,7 @@ export async function fetchPublicImage(
       const response = await fetchFn(currentUrl.toString(), {
         method: "GET",
         redirect: "manual",
-        headers: { "User-Agent": "qq-voice-room" },
+        headers: { "User-Agent": "qqbot" },
         signal,
       });
 
