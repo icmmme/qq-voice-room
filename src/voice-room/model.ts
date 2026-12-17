@@ -5,6 +5,7 @@ import type { ModelConfig } from "../config.js";
 import { estimateTokens } from "../prompting/token-estimate.js";
 import type { RoomAnswer, RoomPrompt } from "./types.js";
 import { RoomModelDiagnostics, type RoomModelDiagnostic } from "./model-diagnostics.js";
+import { isProviderProgressChunk, ProgressWatch, progressLimits, wallClock } from "./progress-watch.js";
 import type { MemoryDistillGenerator } from "./memory-distiller.js";
 import { prepareNaturalRoomPrompt } from "./prompt-render.js";
 import type { RoomProjectInfoSection, RoomProjectInfoToolkit } from "./project-info.js";
@@ -18,6 +19,14 @@ import {
 } from "./web.js";
 
 export const ROOM_MODEL_ROUND_TIMEOUT_MS = 90000;
+/**
+ * How long one attempt may stay silent before its first output. A reasoning model thinks
+ * without emitting anything, so this is deliberately longer than the gap allowed between
+ * later outputs; `progressLimits` still keeps the backup chain's reserve out of it.
+ */
+export const ROOM_MODEL_FIRST_OUTPUT_MS = 45_000;
+/** How long one attempt may go without any output once it has started producing. */
+export const ROOM_MODEL_IDLE_MS = 20_000;
 export const ROOM_LIFECYCLE_MAX_TOKENS = 1024;
 export const ROOM_LIFECYCLE_DEEP_MAX_TOKENS = 6144;
 export const ROOM_LIFECYCLE_PROTOCOL_RESERVE_TOKENS = 256;
@@ -1216,28 +1225,49 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
             ? resolveThinkingPayload(config, false, currentModel.id, true)
             : currentThinking;
           diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, roundThinking.disableRequested);
+          // One watch per attempt: the provider stream feeds it, and a stalled attempt is
+          // aborted so the fallback chain can still run inside the turn's own deadline.
+          const attemptController = new AbortController();
+          let stalled = false;
+          const watch = new ProgressWatch(
+            wallClock,
+            progressLimits({ totalMs: ROOM_MODEL_ROUND_TIMEOUT_MS, firstMs: ROOM_MODEL_FIRST_OUTPUT_MS, idleMs: ROOM_MODEL_IDLE_MS }),
+            () => { stalled = true; attemptController.abort(new Error("room-model-no-progress")); },
+          );
+          const attemptSignal = signal ? AbortSignal.any([signal, attemptController.signal]) : attemptController.signal;
+          watch.start();
           try {
             result = await runtime.complete(currentModel, {
               systemPrompt: currentSystemPrompt,
               tools: allowToolsThisRound ? tools : [],
               messages: currentMessages,
             }, {
-              signal,
+              signal: attemptSignal,
               timeoutMs: ROOM_MODEL_ROUND_TIMEOUT_MS,
               maxTokens,
               maxRetries: 0,
               onResponse: response => { try { diagnostic.response(response.status, response.headers); } catch { diagnostic.incomplete(); } },
-              onProviderStreamEvent: event => { try { diagnostic.event(event); } catch { diagnostic.incomplete(); } },
+              onProviderStreamEvent: event => {
+                try { diagnostic.event(event); } catch { diagnostic.incomplete(); }
+                if (isProviderProgressChunk(event)) watch.event({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "x" } });
+              },
               onPayload: payload => {
                 if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("room-model-payload");
                 return { ...payload, ...roundThinking.payload };
               },
             });
           } catch (error) {
+            watch.stop();
+            if (stalled) {
+              // A stalled attempt is a provider problem, not a cancellation: fall back if one exists.
+              if (tryRecoveryFallback()) continue;
+              throw new RoomModelError("request");
+            }
             if (signal.aborted) throw new RoomModelError("cancelled");
             if (tryRecoveryFallback()) continue;
             throw error;
           }
+          watch.stop();
           try { diagnostic.result(result); } catch { diagnostic.incomplete(); }
           signal.throwIfAborted();
           // Report the call that actually answered this round, so a provider fallback is not charged to the primary.

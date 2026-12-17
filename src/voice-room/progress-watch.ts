@@ -165,6 +165,35 @@ export function isProgressEvent(event: unknown): boolean {
 }
 
 /**
+ * True when a raw provider stream chunk proves the round is alive.
+ *
+ * A provider adapter reports `{ choices: [{ delta, finish_reason }] }`, not the agent
+ * envelope {@link isProgressEvent} reads, so a caller that only has the provider stream
+ * classifies it here. A non-empty content, reasoning or tool-call delta counts; a chunk
+ * that only carries usage or a finish reason proves nothing and is ignored.
+ */
+export function isProviderProgressChunk(chunk: unknown): boolean {
+  const row = asRecord(chunk);
+  if (!row) return false;
+  const choices = Array.isArray(row.choices) ? row.choices : undefined;
+  const choice = asRecord(choices?.[0]);
+  if (!choice) return false;
+  const delta = asRecord(choice.delta) ?? asRecord(choice.message);
+  if (!delta) return false;
+  for (const field of ["content", "reasoning_content", "reasoning", "reasoning_text"] as const) {
+    if (typeof delta[field] === "string" && (delta[field] as string).length > 0) return true;
+  }
+  const calls = Array.isArray(delta.tool_calls) ? delta.tool_calls : undefined;
+  for (const call of calls ?? []) {
+    const entry = asRecord(call);
+    const fn = asRecord(entry?.function);
+    if (typeof fn?.name === "string" && fn.name.length > 0) return true;
+    if (typeof entry?.index === "number" && typeof fn?.arguments === "string" && fn.arguments.length > 0) return true;
+  }
+  return false;
+}
+
+/**
  * Calls `timeout` when a model turn stops producing output.
  *
  * Lifecycle: `turn_start` (or `start()`) arms the first-output grace; every valid output

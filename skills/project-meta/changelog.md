@@ -1,6 +1,7 @@
 # VoiceRoom 更新日志
 
 ## 2026-12-17
+- `progress-watch` 接入 `model.ts`：每轮模型调用改用双阈值无进展看门狗（首次输出 45s、输出间隔 20s）取代单纯的 90s 整体超时，停滞的 attempt 会被 abort 并走备用路线回退；工具执行期间计时器已 `stop()`，一次长工具调用不再误杀整轮。新增 `isProviderProgressChunk()` 适配 provider 原始 chunk（`{choices:[{delta}]}`）与 agent 层事件形状的差异。
 - 脱敏补齐为参考实现的三层结构：`redaction.ts`（规则层，新增 `ACCOUNT_HINT` 与 `cueAttachedAt` 供上层判断「账号线索是否紧贴数字」）、`output-filter.ts`（形状层：内部路径、`sk-/ghp-/xox-` 类凭证、bot token、邮箱，含 `example` 豁免）、`desensitize.ts`（输出格式层：链接优先切分且链接内数字保留、仅遮蔽 token/secret/phone/qq 等参数值；语义化标签 `[手机号]`/`QQ[QQ号]`/`[数字]`；版本号、端口、`第N号`、年份区间、点分日期白名单，但账号线索后的数字不豁免）。两层各自导出局限声明常量。**三模块均为独立新增，`PrivacyGuard` 尚未接入。**
 - 新增 `redaction.ts` 内容脱敏模块（纯函数、零依赖）：识别手机号/QQ/微信号/`wxid`/邮箱/变形邮箱（`name at host dot com`、`艾特…点com`）与分隔符穿插、中文数字书写的号码；日期（`2026-10-27`、`10月27日`、`2026-2027` 学年、`20261027`）与版本号（`QQ 9.0.8`）豁免，但账号线索后的数字不豁免；`maskPrivateDetailed()` 额外返回命中类别。注意输出为 NFKC 归一化后的文本，需保留原文的调用方应改用 `looksPrivate()` 拦截。**尚未接入 `PrivacyGuard`，当前为独立模块。**
 - 新增 `user-notice.ts` 用户可见通知白名单：所有可能进群的失败提示改为从封闭的 host code 常量表取值，任何不在表内的 reason（含模型输出、异常 message、路径、密钥）一律回落到固定文案，不再拼接原文；修复 `/room digest` 失败时把 `DigestGenerationError` 的原始 message（可含模型输出的词条名）直接发进群的泄漏路径。

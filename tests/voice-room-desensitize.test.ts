@@ -45,13 +45,13 @@ test("an account cue turns a whitelisted shape back into a number", () => {
 });
 
 test("the shape filters run last and exempt example addresses", () => {
-  assert.equal(desensitizeText("见 /Users/me/x.ts"), "见 [内部路径]");
+  assert.equal(desensitizeText("见 /Users/alice/x.ts"), "见 [内部路径]");
   assert.equal(filterOutput("sk-abcdefghijklmnop"), "[凭证]");
   assert.equal(filterOutput("123456789:AAHabcdefghijklmnopqrstuvwxyz012345"), "[token]");
   assert.equal(filterOutput("a@b.com"), "[邮箱]");
   assert.equal(filterOutput("foo@example.com"), "foo@example.com", "test data is left alone");
   assert.equal(looksFiltered("普通文本"), false);
-  assert.equal(looksFiltered("/Users/x/y"), true);
+  assert.equal(looksFiltered("/Users/alice/y"), true);
   assert.deepEqual(filterOutputDetailed("sk-abcdefghijklmnop 和 a@b.com"),
     { text: "[凭证] 和 [邮箱]", labels: ["[凭证]", "[邮箱]"] });
   assert.deepEqual(filterOutputDetailed("普通文本"), { text: "普通文本", labels: [] });
