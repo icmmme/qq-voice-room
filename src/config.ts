@@ -1,7 +1,18 @@
 import { calculateContextBudget, HIGH_CONTEXT_WINDOW_THRESHOLD,
   type PaContextWindowSource } from "./prompting/context-budget.js";
 
-export type ModelThinkingMode = "auto" | "enabled" | "disabled";
+/**
+ * How a turn reasons. The levels are sent to the provider as `reasoning_effort`; `off` sends
+ * nothing, which lets the provider use its own default.
+ */
+export type ModelThinkingMode = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+/**
+ * The levels `PA_THINKING` accepts. The gateway behind `PA_BASE_URL` was measured to honour
+ * these, and the fallback route honours `reasoning_effort` too. `max` is left out on purpose:
+ * pi-ai drops it to the next lower level unless the model declares a level map, so accepting
+ * it here would be a setting that silently does something else.
+ */
+export const THINKING_LEVELS = ["off", "low", "high"] as const;
 
 export interface ModelConfig {
   baseUrl: string;
@@ -86,12 +97,12 @@ export function readModelConfig(env: NodeJS.ProcessEnv = process.env): ModelConf
     return trimmed;
   };
   const thinkingRaw = env.PA_THINKING?.trim().toLowerCase();
-  let thinkingMode: ModelThinkingMode = "auto";
+  let thinkingMode: ModelThinkingMode = "off";
   if (thinkingRaw) {
-    if (thinkingRaw === "auto" || thinkingRaw === "enabled" || thinkingRaw === "disabled") {
-      thinkingMode = thinkingRaw;
+    if ((THINKING_LEVELS as readonly string[]).includes(thinkingRaw)) {
+      thinkingMode = thinkingRaw as ModelThinkingMode;
     } else {
-      throw new Error("PA_THINKING 仅支持 auto、enabled 或 disabled。");
+      throw new Error(`PA_THINKING 仅支持 ${THINKING_LEVELS.join("、")}。`);
     }
   }
   const visionModelId = env.PA_VISION_MODEL?.trim() || undefined;

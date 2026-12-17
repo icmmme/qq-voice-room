@@ -6448,7 +6448,7 @@ test("roomLifecycleGenerator sends image_url to dedicated vision model and falls
       contextWindow: 8192,
       maxTokens: 512,
       requestTimeoutMs: 5000,
-      thinkingMode: "auto",
+      thinkingMode: "off",
     }, dir);
 
     const prompt = {

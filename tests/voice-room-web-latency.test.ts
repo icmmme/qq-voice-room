@@ -7,9 +7,12 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   parseNaturalLifecycleAnswer,
+  ROOM_MAX_TOOL_CALLS,
   ROOM_MAX_TOOL_ROUNDS,
   roomLifecycleGenerator,
   RoomModelError,
+  settleStoppedTurnAnswer,
+  TOOL_LIMIT_FALLBACK_BODY,
 } from "../src/voice-room/model.js";
 import type { RoomPrompt } from "../src/voice-room/types.js";
 import {
@@ -30,6 +33,7 @@ type PlannedResponse =
 interface RecordedChatRequest {
   readonly model: string;
   readonly thinking?: unknown;
+  readonly reasoning_effort?: unknown;
   readonly tools?: unknown[];
 }
 
@@ -120,7 +124,7 @@ function makeTestPrompt(text = "分析 Redis 架构原理"): RoomPrompt {
   };
 }
 
-test("roomLifecycleGenerator disables thinking on tool-scheduling rounds and restores it on final synthesis", async () => {
+test("roomLifecycleGenerator sends the configured reasoning level on every round and counts the tool budget by call", async () => {
   const queue: PlannedResponse[] = [
     { kind: "tool-calls", calls: [{ id: "tc-1", name: "web_search", arguments: JSON.stringify({ query: "Redis cluster architecture" }) }] },
     { kind: "tool-calls", calls: [{ id: "tc-2", name: "web_search", arguments: JSON.stringify({ query: "Redis slot hash" }) }] },
@@ -137,7 +141,7 @@ test("roomLifecycleGenerator disables thinking on tool-scheduling rounds and res
       contextWindow: 16384,
       maxTokens: 1024,
       requestTimeoutMs: 10000,
-      thinkingMode: "auto",
+      thinkingMode: "off",
     }, dir);
 
     const web: RoomWebToolkit = {
@@ -151,27 +155,114 @@ test("roomLifecycleGenerator disables thinking on tool-scheduling rounds and res
       web,
     });
     assert.equal(answer.kind, "reply");
-    assert.equal(ROOM_MAX_TOOL_ROUNDS, 3);
     assert.equal(mock.requests.length, 4);
 
-    // Rounds 0, 1, 2 allow tool calls -> forced thinking disabled
+    // Three calls are under the budget, so every round still offers tools: the budget is
+    // counted in calls, and three calls leave room to spare.
     for (let i = 0; i < 3; i++) {
-      assert.deepEqual(mock.requests[i]!.thinking, { type: "disabled" }, `round ${i} must disable thinking`);
+      assert.equal(mock.requests[i]!.thinking, undefined, `round ${i} sends no thinking field when the level is off`);
+      assert.equal(mock.requests[i]!.reasoning_effort, undefined, `round ${i} sends no level when it is off`);
       assert.ok((mock.requests[i]!.tools?.length ?? 0) > 0, `round ${i} must expose tools`);
     }
-    // Round 3 hits ROOM_MAX_TOOL_ROUNDS limit -> tools disabled & native deep thinking restored
-    assert.equal(mock.requests[3]!.thinking, undefined, "final synthesis round must restore deep thinking");
-    assert.equal(mock.requests[3]!.tools?.length ?? 0, 0);
+    // The last round answered without asking for a tool, so it carries no tools either.
+    assert.equal(mock.requests[3]!.thinking, undefined);
+    assert.equal(mock.requests[3]!.reasoning_effort, undefined);
 
-    // Tool-free deep turn must also keep native deep thinking on round 0
+    // A tool-free deep turn asks for the same level on round 0.
     queue.push({ kind: "text", text: "无工具直出深度回答。" });
     const reqStart = mock.requests.length;
     await generate(makeTestPrompt(), new AbortController().signal, 500, { deep: true });
-    assert.equal(mock.requests[reqStart]!.thinking, undefined, "tool-free deep turn must keep deep thinking");
+    assert.equal(mock.requests[reqStart]!.reasoning_effort, undefined);
+
+    // With a level configured, every round carries it.
+    const leveled = roomLifecycleGenerator({
+      baseUrl: mock.baseUrl,
+      modelId: "deepseek-v4-pro",
+      apiKey: "test-key",
+      contextWindow: 16384,
+      maxTokens: 1024,
+      requestTimeoutMs: 10000,
+      thinkingMode: "high",
+    }, dir);
+    queue.push({ kind: "tool-calls", calls: [{ id: "tc-9", name: "web_search", arguments: JSON.stringify({ query: "Redis sentinel" }) }] });
+    queue.push({ kind: "text", text: "哨兵模式用多数派投票决定主节点失效。" });
+    const leveledStart = mock.requests.length;
+    await leveled(makeTestPrompt(), new AbortController().signal, 500, { deep: true, web });
+    assert.ok(mock.requests.length > leveledStart, "the leveled turn reached the provider");
+    for (const request of mock.requests.slice(leveledStart)) {
+      assert.equal(request.reasoning_effort, "high", "every round asks for the configured level");
+    }
   } finally {
     await mock.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a turn that spends its whole tool budget answers from what it has, with no raw lookup in the group", async () => {
+  const queue: PlannedResponse[] = [];
+  // Every round asks for one more lookup, so the call budget is what ends the turn.
+  for (let index = 0; index < ROOM_MAX_TOOL_CALLS; index += 1) {
+    queue.push({ kind: "tool-calls", calls: [{ id: `tc-${index}`, name: "web_search", arguments: JSON.stringify({ query: `Redis topic ${index}` }) }] });
+  }
+  queue.push({ kind: "text", text: "Redis 集群把键空间分成 16384 个槽位。" });
+  const mock = await startMockSseServer(queue);
+  const dir = mkdtempSync(join(tmpdir(), "qq-tool-budget-"));
+  try {
+    const generate = roomLifecycleGenerator({
+      baseUrl: mock.baseUrl,
+      modelId: "deepseek-v4-pro",
+      apiKey: "test-key",
+      contextWindow: 16384,
+      maxTokens: 1024,
+      requestTimeoutMs: 10000,
+      thinkingMode: "off",
+    }, dir);
+    const web: RoomWebToolkit = {
+      hasSearch: true,
+      search: async q => [{ title: q, url: `https://example.com/${encodeURIComponent(q)}`, snippet: "snippet" }],
+      fetchUrl: async () => null,
+    };
+
+    const answer = await generate(makeTestPrompt(), new AbortController().signal, 500, { deep: true, web });
+    assert.equal(answer.kind, "reply");
+    // The round after the budget ran out still offered no tools.
+    const last = mock.requests.at(-1)!;
+    assert.equal(last.tools?.length ?? 0, 0, "the round past the budget offers no tools");
+    assert.ok(mock.requests.filter(r => (r.tools?.length ?? 0) > 0).length <= ROOM_MAX_TOOL_CALLS,
+      "a round that offers tools never exceeds the call budget");
+    if (answer.kind === "reply") {
+      const joined = answer.segments.join("\n");
+      assert.equal(/"hits"\s*:|"status"\s*:\s*"(?:ok|empty)"/.test(joined), false, "no raw tool output reaches the group");
+      assert.equal(/工具调用已达上限|搜索次数或剩余时间已到/.test(joined), false, "no talk about the cap reaches the group");
+    }
+  } finally {
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("settleStoppedTurnAnswer keeps the model's answer and drops what a stopped turn must not send", () => {
+  // A normal answer passes through untouched.
+  assert.deepEqual(settleStoppedTurnAnswer(["Redis 用 16384 个槽位做分片。"]), ["Redis 用 16384 个槽位做分片。"]);
+  // Raw lookup output is not an answer.
+  assert.deepEqual(settleStoppedTurnAnswer(['{"query":"redis","status":"ok","hits":[{"title":"x"}]}']), [TOOL_LIMIT_FALLBACK_BODY]);
+  // Talk about the cap is dropped sentence by sentence; the rest of the answer stays.
+  assert.deepEqual(
+    settleStoppedTurnAnswer(["Redis 用 16384 个槽位做分片。工具调用已达上限，这次没有执行。"]),
+    ["Redis 用 16384 个槽位做分片。"],
+  );
+  // A supplement with no main answer to attach to is dropped.
+  assert.deepEqual(settleStoppedTurnAnswer(["补一句：另外还有哨兵模式。"]), [TOOL_LIMIT_FALLBACK_BODY]);
+  // A supplement after a real answer is kept, joined onto it.
+  assert.deepEqual(
+    settleStoppedTurnAnswer(["Redis 用 16384 个槽位做分片。", "补一句：另外还有哨兵模式。"]),
+    ["Redis 用 16384 个槽位做分片。另外还有哨兵模式。"],
+  );
+  // Nothing usable at all.
+  assert.deepEqual(settleStoppedTurnAnswer([]), [TOOL_LIMIT_FALLBACK_BODY]);
+  assert.deepEqual(settleStoppedTurnAnswer(["   "]), [TOOL_LIMIT_FALLBACK_BODY]);
+  // A sentence cut off mid-thought is not an answer.
+  assert.deepEqual(settleStoppedTurnAnswer(["Redis 用 16384 个槽位，"]), [TOOL_LIMIT_FALLBACK_BODY]);
 });
 
 test("searchPublicWebDetailed races hedged secondary provider after delay, aborts slow loser, and skips hedge on fast hits", async () => {
@@ -350,7 +441,9 @@ test("web latency constants and conservative isDeepRequest defaults match spec",
   assert.equal(WEB_SEARCH_HEDGE_DELAY_MS, 1500);
   assert.equal(WEB_SEARCH_CACHE_TTL_MS, 4 * 60 * 1000);
   assert.equal(WEB_FETCH_CACHE_TTL_MS, 15 * 60 * 1000);
-  assert.equal(ROOM_MAX_TOOL_ROUNDS, 3);
+  assert.equal(ROOM_MAX_TOOL_CALLS, 8, "the tool budget is counted in calls, as the reference runtime does");
+  assert.equal(ROOM_MAX_TOOL_ROUNDS, ROOM_MAX_TOOL_CALLS + 2,
+    "the round cap follows the call budget, so a round cap can never end a turn that still had calls left");
 
   assert.equal(isDeepRequest("帮我看下 https://github.com/org/repo", true), true);
   assert.equal(isDeepRequest("分析并对比这两种方案架构原理和源码实现", false), true);
@@ -403,7 +496,7 @@ test("roomLifecycleGenerator recovers with one clean prose retry when final roun
       contextWindow: 16384,
       maxTokens: 1024,
       requestTimeoutMs: 10000,
-      thinkingMode: "auto",
+      thinkingMode: "off",
     }, dir);
 
     const web: RoomWebToolkit = {

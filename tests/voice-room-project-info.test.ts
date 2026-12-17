@@ -69,7 +69,7 @@ test("createRoomProjectInfoToolkit loads overview, changelog, manifest, and hot-
       manifestPath,
       models: {
         chatModelId: "deepseek-reasoner",
-        thinkingMode: "auto",
+        thinkingMode: "high",
         visionMode: "dedicated",
         visionModelId: "gemini-flash-vision",
         voiceEnabled: true,
@@ -103,7 +103,7 @@ test("createRoomProjectInfoToolkit loads overview, changelog, manifest, and hot-
       manifestPath,
       models: {
         chatModelId: "group/voice-room",
-        thinkingMode: "auto",
+        thinkingMode: "high",
         visionMode: "primary",
         voiceEnabled: false,
         webSearchEnabled: true,
@@ -181,7 +181,7 @@ test("createRoomProjectInfoToolkit strips secrets, QQ IDs, and internal paths vi
       permitsText,
       models: {
         chatModelId: "deepseek-chat",
-        thinkingMode: "auto",
+        thinkingMode: "high",
         visionMode: "primary",
         voiceEnabled: false,
         webSearchEnabled: true,
@@ -228,7 +228,7 @@ test("VoiceRoom injects runtime overview into systemPrompt and passes projectInf
     manifestPath,
     models: {
       chatModelId: "deepseek-reasoner",
-      thinkingMode: "auto",
+      thinkingMode: "high",
       visionMode: "primary",
       voiceEnabled: true,
       voiceEngine: "Fish TTS (日语语音)",

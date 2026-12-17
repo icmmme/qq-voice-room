@@ -115,7 +115,7 @@ test("roomLifecycleGenerator reports each round's usage under the route that ans
       PA_BASE_URL: server.baseUrl,
       PA_MODEL: "group/voice-room",
       PA_API_KEY: "primary-secret-key",
-      PA_THINKING: "auto",
+      PA_THINKING: "off",
     });
     const seen: RoomModelUsage[] = [];
     const generate = roomLifecycleGenerator(config, dir);

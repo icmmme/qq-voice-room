@@ -205,7 +205,7 @@ function sanitizeModels(
 ): RoomProjectModelSnapshot {
   const rawChatModelId = sanitizeScalar(models.chatModelId, permitsText, 80) ?? "configured-model";
   const chatModelId = formatPublicModelLabel(rawChatModelId);
-  const thinkingMode = sanitizeScalar(models.thinkingMode, permitsText, 24) ?? "auto";
+  const thinkingMode = sanitizeScalar(models.thinkingMode, permitsText, 24) ?? "off";
   const visionModelId = sanitizeScalar(models.visionModelId, permitsText, 80);
   const voiceEngine = sanitizeScalar(models.voiceEngine, permitsText, 48);
   const digestSchedule = sanitizeScalar(models.digestSchedule, permitsText, 48);

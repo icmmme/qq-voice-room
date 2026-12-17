@@ -56,7 +56,7 @@ async function main() {
   const projectInfo = createRoomProjectInfoToolkit({
     models: {
       chatModelId: model.modelId,
-      thinkingMode: model.thinkingMode ?? "auto",
+      thinkingMode: model.thinkingMode ?? "off",
       visionMode: model.visionModelId ? "dedicated" : model.modelSupportsVision !== false ? "primary" : "disabled",
       ...(model.visionModelId ? { visionModelId: model.visionModelId } : {}),
       voiceEnabled: Boolean(fish),
@@ -89,7 +89,7 @@ async function main() {
     outputReserve: budget.outputReserve,
     safetyMargin: budget.safetyMargin,
     inputBudget: budget.inputBudget,
-    thinkingMode: model.thinkingMode ?? "auto",
+    thinkingMode: model.thinkingMode ?? "off",
     replyDeadlineSource: settings.replyDeadlineSource ?? "default",
     replyDeadlineMs: room.limits.replyDeadlineMs,
     nonReplyTimeoutMs: room.limits.requestTimeoutMs,

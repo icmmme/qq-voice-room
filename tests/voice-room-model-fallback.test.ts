@@ -17,6 +17,7 @@ interface RecordedRequest {
   readonly authorization?: string;
   readonly model: string;
   readonly thinking?: unknown;
+  readonly reasoning_effort?: unknown;
   readonly tools?: unknown[];
 }
 
@@ -31,12 +32,14 @@ async function startMockOpenAiServer(
       const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
         model: string;
         thinking?: unknown;
+        reasoning_effort?: unknown;
         tools?: unknown[];
       };
       const record: RecordedRequest = {
         authorization: req.headers.authorization,
         model: parsed.model,
         thinking: parsed.thinking,
+        reasoning_effort: parsed.reasoning_effort,
         tools: parsed.tools,
       };
       requests.push(record);
@@ -166,7 +169,7 @@ test("roomLifecycleGenerator and roomWorkerVoiceTranslator fall back from primar
       PA_FALLBACK_BASE_URL: fallback.baseUrl,
       PA_FALLBACK_MODEL: "deepseek-flash",
       PA_FALLBACK_API_KEY: "fallback-secret-key",
-      PA_THINKING: "auto",
+      PA_THINKING: "off",
     });
 
     const mockWeb: RoomWebToolkit = {
@@ -185,7 +188,10 @@ test("roomLifecycleGenerator and roomWorkerVoiceTranslator fall back from primar
     assert.equal(fallback.requests.length, 1);
     assert.equal(fallback.requests[0]!.model, "deepseek-flash");
     assert.equal((fallback.requests[0]!.tools?.length ?? 0) > 0, true);
-    assert.deepEqual(fallback.requests[0]!.thinking, { type: "disabled" });
+    // With the level off, the fallback route carries neither a level nor a thinking switch:
+    // the old per-round disable is gone, so nothing here has to be forced off.
+    assert.equal(fallback.requests[0]!.thinking, undefined);
+    assert.equal(fallback.requests[0]!.reasoning_effort, undefined);
 
     const translator = roomWorkerVoiceTranslator(config, dir);
     const ja = await translator(makeRoomPrompt("我现在用备用线路回你了"), new AbortController().signal);

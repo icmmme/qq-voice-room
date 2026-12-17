@@ -1,7 +1,7 @@
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, ImageContent, Message, Tool, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import { join } from "node:path";
-import type { ModelConfig } from "../config.js";
+import type { ModelConfig, ModelThinkingMode } from "../config.js";
 import { estimateTokens } from "../prompting/token-estimate.js";
 import type { RoomAnswer, RoomPrompt } from "./types.js";
 import { RoomModelDiagnostics, type RoomModelDiagnostic } from "./model-diagnostics.js";
@@ -33,7 +33,20 @@ export const ROOM_LIFECYCLE_DEEP_MAX_TOKENS = 6144;
 export const ROOM_LIFECYCLE_PROTOCOL_RESERVE_TOKENS = 256;
 export const ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS = 12;
 export const ROOM_TOOL_RESERVE_MS = 20_000;
-export const ROOM_MAX_TOOL_ROUNDS = 3;
+/**
+ * Tool calls one turn may run, counted per call rather than per round: a round that asks
+ * for three lookups spends three. The 20s reserve above is what stops a long turn; this
+ * count only stops a loop.
+ */
+export const ROOM_MAX_TOOL_CALLS = 8;
+/**
+ * How many times the turn may go back to the model. Derived from the call budget rather than
+ * set beside it: a separate round cap would end a turn that still had calls left, so one
+ * lookup per round could never reach the budget. Each round either spends at least one call
+ * or answers, so the budget bounds the loop; the extra two rounds are the final answer and
+ * the one DSML recovery retry.
+ */
+export const ROOM_MAX_TOOL_ROUNDS = ROOM_MAX_TOOL_CALLS + 2;
 const ROOM_MAX_TOOL_CALLS_PER_ROUND = 3;
 const TOOL_ROUND_SAFETY_RESERVE = 512;
 
@@ -411,6 +424,63 @@ function stripLeakedToolMarkup(raw: string): { readonly text: string; readonly l
 }
 
 /**
+ * Raw lookup output the model pasted into its answer. A turn that was stopped from calling
+ * tools must never send this: it is what the tools returned, not what the asker was told.
+ * The shapes are the ones `executeRoomToolCall` builds, so an ordinary answer that merely
+ * mentions a URL or a query is left alone.
+ */
+const RAW_TOOL_OUTPUT = /"status"\s*:\s*"(?:ok|empty)"|"hits"\s*:\s*\[|"toolCallId"|"query"\s*:\s*"|"context_budget_tight"|"time_budget_tight"|"fetch_failed_or_blocked"/i;
+/** Talk about the cap itself: the model repeating the note it was given, in the asker's face. */
+const INTERNAL_LIMIT_TALK = /搜索次数或剩余时间已到|工具调用已关闭|工具调用已达上限|剩余时间不够再查|这次没有执行|本轮工具(?:调用|已经用完)|抓取工具/;
+/** A sentence that only makes sense after an answer that was never sent. */
+const SUPPLEMENT_LEAD = /^(?:刚才那部分|刚补一句|补一句|补充一句|接着刚才|接着上(?:面|条)|上一条)/;
+/** What the group sees when a stopped turn left nothing usable. */
+export const TOOL_LIMIT_FALLBACK_BODY = "这题我没查完，可以换个问法再问我。";
+
+/**
+ * The answer a turn that was stopped from calling tools may send.
+ *
+ * A stopped turn answers from what it already looked up, so the model's own words are kept.
+ * Three things are not: raw tool output, talk about the cap, and a supplement with no main
+ * answer to attach to. When nothing usable is left, the asker gets one fixed sentence
+ * instead of a lookup pasted into the group.
+ */
+export function settleStoppedTurnAnswer(segments: readonly string[]): readonly string[] {
+  const piecesOf = (text: string): string[] =>
+    text.split(/(?<=[。！？!?])|\n+/).map(part => part.trim()).filter(Boolean);
+  const usable = (text: string): string | undefined => {
+    const trimmed = text.trim();
+    if (!trimmed || RAW_TOOL_OUTPUT.test(trimmed)) return undefined;
+    const kept = piecesOf(trimmed).filter(part => !INTERNAL_LIMIT_TALK.test(part));
+    const body = kept.join("").trim();
+    if (!body || INTERNAL_LIMIT_TALK.test(body)) return undefined;
+    // A trailing comma means the sentence was cut off mid-thought.
+    if (/[，、：:]$/.test(body) && !/[。！？!?]/.test(body)) return undefined;
+    return body;
+  };
+
+  let main: string | undefined;
+  const extras: string[] = [];
+  for (const raw of segments) {
+    const text = raw.trim();
+    if (!text) continue;
+    if (SUPPLEMENT_LEAD.test(text)) {
+      const extra = usable(text.replace(SUPPLEMENT_LEAD, "").replace(/^[：:\s，,]+/, ""));
+      if (extra) extras.push(extra);
+      continue;
+    }
+    const body = usable(text);
+    if (!body || SUPPLEMENT_LEAD.test(body)) continue;
+    main = body;
+    extras.length = 0;
+  }
+  if (!main) return Object.freeze([TOOL_LIMIT_FALLBACK_BODY]);
+  if (!extras.length) return Object.freeze([main]);
+  const gap = /[。！？!?]$/.test(main) ? "" : "。";
+  return Object.freeze([`${main}${gap}${extras.join("")}`]);
+}
+
+/**
  * Natural plain-text parser for lifecycle replies, supporting `[SKIP]`, free Chinese prose
  * (with semantic chunking for long replies), and backwards-compatible JSON answers.
  */
@@ -473,38 +543,16 @@ function diagnosticStage(prompt: RoomPrompt): RoomModelDiagnostic["stage"] {
   } catch { return "reply"; }
 }
 
-function resolveThinkingPayload(config: ModelConfig, deep: boolean, modelId = config.modelId, forceDisable = false): {
-  payload: Record<string, unknown>;
-  disableRequested: boolean;
-} {
-  const mode = config.thinkingMode ?? "auto";
-  const isDeepSeekModel = modelId === "deepseek-flash" || modelId === "deepseek-v4-pro"
-    || /^deepseek-(?:chat|v3|v4)/i.test(modelId);
-  if (forceDisable) {
-    return {
-      payload: isDeepSeekModel ? { thinking: { type: "disabled" } } : {},
-      disableRequested: isDeepSeekModel,
-    };
-  }
-  const isDeepSeekToggle = modelId === "deepseek-flash" || modelId === "deepseek-v4-pro"
-    || ((mode === "enabled" || mode === "disabled") && /^deepseek-(?:chat|v3|v4)/i.test(modelId));
-  if (mode === "disabled") {
-    return {
-      payload: isDeepSeekToggle ? { thinking: { type: "disabled" } } : {},
-      disableRequested: isDeepSeekToggle,
-    };
-  }
-  if (mode === "enabled") {
-    return {
-      payload: isDeepSeekToggle ? { thinking: { type: "enabled" } } : {},
-      disableRequested: false,
-    };
-  }
-  // auto: keep fast non-thinking for casual/voice, allow native reasoning on deep analysis
-  if (!deep && isDeepSeekToggle) {
-    return { payload: { thinking: { type: "disabled" } }, disableRequested: true };
-  }
-  return { payload: {}, disableRequested: false };
+/**
+ * The reasoning level one call asks for. `undefined` sends no level at all, which leaves the
+ * provider on its own default.
+ *
+ * The level is passed through pi-ai rather than injected into the payload: pi-ai already
+ * knows how each provider spells it, and a hand-written field would bypass that.
+ */
+function resolveThinkingLevel(config: ModelConfig): ModelThinkingMode | undefined {
+  const mode = config.thinkingMode ?? "off";
+  return mode === "off" ? undefined : mode;
 }
 
 function createRuntimeAccessor(config: ModelConfig, roomDataDir: string, registeredMaxTokens: number) {
@@ -518,7 +566,7 @@ function createRuntimeAccessor(config: ModelConfig, roomDataDir: string, registe
         });
         runtime.registerProvider("room-provider", {
           baseUrl: config.baseUrl, api: "openai-completions", models: [{
-            id: config.modelId, name: config.modelId, reasoning: false,
+            id: config.modelId, name: config.modelId, reasoning: true,
             input: config.modelSupportsVision !== false ? ["text", "image"] : ["text"],
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
             contextWindow: config.contextWindow, maxTokens: registeredMaxTokens,
@@ -529,7 +577,7 @@ function createRuntimeAccessor(config: ModelConfig, roomDataDir: string, registe
         if (config.fallbackBaseUrl && config.fallbackModelId && config.fallbackApiKey) {
           runtime.registerProvider("room-fallback-provider", {
             baseUrl: config.fallbackBaseUrl, api: "openai-completions", models: [{
-              id: config.fallbackModelId, name: config.fallbackModelId, reasoning: false,
+              id: config.fallbackModelId, name: config.fallbackModelId, reasoning: true,
               input: config.modelSupportsVision !== false ? ["text", "image"] : ["text"],
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
               contextWindow: config.contextWindow, maxTokens: registeredMaxTokens,
@@ -541,7 +589,7 @@ function createRuntimeAccessor(config: ModelConfig, roomDataDir: string, registe
         if (config.visionModelId) {
           runtime.registerProvider("room-vision-provider", {
             baseUrl: config.visionBaseUrl ?? config.baseUrl, api: "openai-completions", models: [{
-              id: config.visionModelId, name: config.visionModelId, reasoning: false, input: ["text", "image"],
+              id: config.visionModelId, name: config.visionModelId, reasoning: true, input: ["text", "image"],
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
               contextWindow: config.contextWindow, maxTokens: registeredMaxTokens,
               compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: "max_tokens" },
@@ -950,26 +998,27 @@ async function completeSingleTurnWithFallback(options: {
   const primaryModel = runtime.getModel("room-provider", config.modelId)!;
   const fallbackModel = getFallbackModel(runtime, config);
   const candidates = fallbackModel ? [primaryModel, fallbackModel] : [primaryModel];
+  const reasoningEffort = resolveThinkingLevel(config);
   const diagStage = stage ?? "reply";
   let lastDiagnostic = new RoomModelDiagnostics(diagStage, maxTokens, false);
   let lastError: unknown;
 
   for (const candidate of candidates) {
     signal.throwIfAborted();
-    const thinking = resolveThinkingPayload(config, false, candidate.id);
-    const diagnostic = new RoomModelDiagnostics(diagStage, maxTokens, thinking.disableRequested);
+    const diagnostic = new RoomModelDiagnostics(diagStage, maxTokens, false);
     lastDiagnostic = diagnostic;
     let result: AssistantMessage;
     try {
       result = await runtime.complete(candidate, { systemPrompt, tools: [], messages: userMessages }, {
         signal, timeoutMs, maxTokens, maxRetries: 0,
+        ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(stage ? {
           onResponse: response => { try { diagnostic.response(response.status, response.headers); } catch { diagnostic.incomplete(); } },
           onProviderStreamEvent: event => { try { diagnostic.event(event); } catch { diagnostic.incomplete(); } },
         } : {}),
         onPayload: payload => {
           if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("room-model-payload");
-          return { ...payload, ...thinking.payload, response_format: { type: "json_object" } };
+          return { ...payload, response_format: { type: "json_object" } };
         },
       });
     } catch (error) {
@@ -997,10 +1046,9 @@ async function completeSingleTurnWithFallback(options: {
 export function roomWorkerVoiceTranslator(config: ModelConfig, roomDataDir: string,
   onFailure: (code: RoomModelFailure, diagnostic: RoomModelDiagnostic) => void = () => {}) {
   const maxTokens = 2048;
-  const thinking = resolveThinkingPayload(config, false);
   const getRuntime = createRuntimeAccessor(config, roomDataDir, maxTokens);
   return async (prompt: RoomPrompt, signal: AbortSignal): Promise<string> => {
-    let diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, thinking.disableRequested);
+    let diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, false);
     try {
       signal.throwIfAborted();
       const inputBudget = config.contextWindow - maxTokens - 1024;
@@ -1116,9 +1164,8 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
         ? Math.max(1, Math.min(config.maxTokens, 4096))
         : Math.max(1, Math.min(config.maxTokens, ROOM_LIFECYCLE_MAX_TOKENS));
     const maxTokens = Math.max(256, Math.min(targetMaxTokens, Math.max(256, config.contextWindow - 2048)));
-    const primaryThinking = resolveThinkingPayload(config, deep, config.modelId);
-    let currentThinking = resolveThinkingPayload(config, deep, activeModelId);
-    let diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, currentThinking.disableRequested);
+    const reasoningEffort = resolveThinkingLevel(config);
+    let diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, false);
 
     const hasSearchTools = Boolean(web?.hasSearch);
     const hasFetchTool = Boolean(web);
@@ -1163,12 +1210,10 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
       const switchToFallbackProvider = () => {
         providerFallbackAttempted = true;
         currentModel = fallbackModel!;
-        currentThinking = resolveThinkingPayload(config, deep, currentModel.id);
       };
       const switchToTextFallback = () => {
         visionFallbackAttempted = true;
         currentModel = runtime.getModel("room-provider", config.modelId)!;
-        currentThinking = primaryThinking;
         providerFallbackAttempted = false;
         const fallbackPrepared = prepareNaturalRoomPrompt(prompt, {
           deep,
@@ -1197,6 +1242,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
       let usedWebTools = false;
       let usedAnyTools = false;
       let softBrakeNudged = false;
+      let toolCallsUsed = 0;
       for (let round = 0; round < maxLoopRounds; round++) {
         signal.throwIfAborted();
         if (round > 0) {
@@ -1205,7 +1251,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
 
         const timeTightForTools = turnDeadline !== undefined && turnDeadline - Date.now() <= ROOM_TOOL_RESERVE_MS;
         let allowToolsThisRound = !disableToolsFallback && tools.length > 0
-          && round < ROOM_MAX_TOOL_ROUNDS && !timeTightForTools;
+          && toolCallsUsed < ROOM_MAX_TOOL_CALLS && round < ROOM_MAX_TOOL_ROUNDS && !timeTightForTools;
         if (usedAnyTools && !allowToolsThisRound && !softBrakeNudged) {
           softBrakeNudged = true;
           currentMessages.push({
@@ -1243,10 +1289,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
             }
             return false;
           };
-          const roundThinking = allowToolsThisRound
-            ? resolveThinkingPayload(config, false, currentModel.id, true)
-            : currentThinking;
-          diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, roundThinking.disableRequested);
+          diagnostic = new RoomModelDiagnostics(diagnosticStage(prompt), maxTokens, false);
           // One watch per attempt: the provider stream feeds it, and a stalled attempt is
           // aborted so the fallback chain can still run inside the turn's own deadline.
           const attemptController = new AbortController();
@@ -1268,6 +1311,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
               timeoutMs: ROOM_MODEL_ROUND_TIMEOUT_MS,
               maxTokens,
               maxRetries: 0,
+              ...(reasoningEffort ? { reasoningEffort } : {}),
               onResponse: response => { try { diagnostic.response(response.status, response.headers); } catch { diagnostic.incomplete(); } },
               onProviderStreamEvent: event => {
                 try { diagnostic.event(event); } catch { diagnostic.incomplete(); }
@@ -1275,7 +1319,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
               },
               onPayload: payload => {
                 if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("room-model-payload");
-                return { ...payload, ...roundThinking.payload };
+                return payload;
               },
             });
           } catch (error) {
@@ -1306,12 +1350,15 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           break;
         }
 
+        // The turn's budget is counted in calls, so one round may only spend what is left.
         const toolCalls = allowToolsThisRound
-          ? result.content.filter((item): item is ToolCall => item.type === "toolCall").slice(0, ROOM_MAX_TOOL_CALLS_PER_ROUND)
+          ? result.content.filter((item): item is ToolCall => item.type === "toolCall")
+            .slice(0, Math.min(ROOM_MAX_TOOL_CALLS_PER_ROUND, ROOM_MAX_TOOL_CALLS - toolCallsUsed))
           : [];
 
         if (toolCalls.length > 0 && (web || historySearch || projectInfo)) {
           usedAnyTools = true;
+          toolCallsUsed += toolCalls.length;
           if (toolCalls.some(call => call.name === "web_search" || call.name === "web_fetch")) {
             usedWebTools = true;
           }
@@ -1344,13 +1391,19 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           continue;
         }
 
-        return parseNaturalLifecycleAnswer(result.stopReason, result.content, {
+        const answer = parseNaturalLifecycleAnswer(result.stopReason, result.content, {
           maxSegments,
           maxChars,
           deep,
           usedWebTools,
           characterName: prepared.characterName,
         });
+        // A turn that ran out of tool budget is the one place a model pastes what a tool
+        // returned, or talks about the cap. Everything else answers as the model wrote it.
+        if (answer.kind === "reply" && usedAnyTools && (softBrakeNudged || !allowToolsThisRound)) {
+          return Object.freeze({ kind: "reply" as const, segments: settleStoppedTurnAnswer(answer.segments) });
+        }
+        return answer;
       }
       throw new RoomModelError("incomplete");
     } catch (error) {
