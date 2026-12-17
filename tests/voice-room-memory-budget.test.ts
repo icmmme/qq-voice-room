@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import {
   DEFAULT_MAX_MEMORY_CONTENT_CHARS,
   DEFAULT_MAX_WRITE_CONTENT_CHARS,
+  DEFAULT_PROFILE_MAX_TOKENS,
   DEFAULT_ROOM_MEMORY_MAX_TOKENS,
   ROOM_MEMORY_FILE,
   RoomMemoryStore,
@@ -101,6 +102,33 @@ test("the room budget holds two entries at the write cap", t => {
   }
   const selected = selectPromptMemories({ entries: store.list({ now: NOW }), queryText: "群约", now: NOW });
   assert.equal(selected.roomContext.length, 2, `room budget ${DEFAULT_ROOM_MEMORY_MAX_TOKENS} fits two full-length facts`);
+});
+
+test("the default profile budget carries three entries at the write cap", t => {
+  const dir = tempDir(t);
+  const store = new RoomMemoryStore(dir, { now: () => NOW });
+  for (let index = 0; index < 6; index += 1) {
+    assert.equal(store.remember({
+      scope: "member",
+      senderKey: "asker",
+      category: "preference",
+      content: `条目${index}：` + "详".repeat(DEFAULT_MAX_WRITE_CONTENT_CHARS - 5),
+      tags: ["Rust"],
+      now: NOW + index,
+    }).ok, true);
+  }
+  const entries = store.list({ now: NOW });
+  assert.equal(entries.length, 6);
+
+  // A turn uses the default budget, so the assertion is on the default rather than a number.
+  const selected = selectPromptMemories({ entries, queryText: "Rust", senderKey: "asker", now: NOW });
+  assert.equal(selected.memberProfile.length, 3,
+    `default budget ${DEFAULT_PROFILE_MAX_TOKENS} holds three full-length entries`);
+  // Equal scores rank newest first, and the fill stops at the first entry that no longer fits.
+  assert.deepEqual(selected.memberProfile.map(entry => entry.updatedAt - NOW), [5, 4, 3]);
+
+  const previous = selectPromptMemories({ entries, queryText: "Rust", senderKey: "asker", now: NOW, maxMemberTokens: 600 });
+  assert.equal(previous.memberProfile.length, 2, "the budget this replaced stopped at two");
 });
 
 test("a write cap above the read cap is rejected", t => {

@@ -31,7 +31,12 @@ export const DEFAULT_MAX_WRITE_CONTENT_CHARS = 120;
 export const DEFAULT_SELECT_MAX_ITEMS = 6;
 export const DEFAULT_SELECT_MAX_TOKENS = 400;
 export const DEFAULT_PROFILE_MAX_ITEMS = 10;
-export const DEFAULT_PROFILE_MAX_TOKENS = 600;
+/**
+ * Sized to hold three entries at the write cap, which is what a ranked fill needs to carry
+ * the most relevant facts instead of stopping early: the title costs 96 and a full-length line
+ * 250-262 by label, so 1000 holds three of them while 600 held one or two and dropped the rest.
+ */
+export const DEFAULT_PROFILE_MAX_TOKENS = 1000;
 export const DEFAULT_ROOM_MEMORY_MAX_ITEMS = 3;
 /**
  * Room facts carry no date suffix, so a full-length entry costs less than a profile line.
