@@ -18,6 +18,11 @@ import { VoiceRoom } from "../src/voice-room/runtime.js";
 import { RoomStore, type RoomQueuePolicy } from "../src/voice-room/store.js";
 import type { RoomConfig, RoomInput, RoomPrompt } from "../src/voice-room/types.js";
 
+/** The `[#123]` row ids the distill prompt showed, so a fake reply can cite real rows. */
+function citedRowIds(userMessage: string): number[] {
+  return [...userMessage.matchAll(/\[#(\d+)\]/g)].map(match => Number(match[1]));
+}
+
 function makeRoomConfig(): RoomConfig {
   return {
     roomId: "prompt-assembly-test",
@@ -251,6 +256,7 @@ test("RoomMemoryDistiller incrementally updates and expires non-pinned facts whi
     store.appendUser(makeRoomInput("u2", "测试脚本问题已经修完了，现在专注做桌面交互", [], "20001"), baseTs - 2000);
 
     let capturedPrompt = "";
+    let live2dRow: number | undefined;
     const distiller = new RoomMemoryDistiller({
       dataDir: dir,
       store,
@@ -260,12 +266,14 @@ test("RoomMemoryDistiller incrementally updates and expires non-pinned facts whi
       cooldownMs: 0,
       generate: async (_sys, userMsg) => {
         capturedPrompt = userMsg;
+        const [firstRow, secondRow] = citedRowIds(userMsg);
+        live2dRow = firstRow;
         return JSON.stringify({
           memories: [
-            { scope: "member", speaker: "M1", content: "近况：专注桌面交互集成", tags: ["近况"] },
+            { scope: "member", speaker: "M1", content: "近况：专注桌面交互集成", tags: ["近况"], sources: secondRow ? [secondRow] : [] },
           ],
           updates: [
-            { id: oldFact.entry.id, content: "正在开发基于 Live2D 与 VRM 的数字角色项目", tags: ["Live2D", "VRM"] },
+            { id: oldFact.entry.id, content: "正在开发基于 Live2D 与 VRM 的数字角色项目", tags: ["Live2D", "VRM"], sources: firstRow ? [firstRow] : [] },
             { id: pinnedRule.entry.id, content: "尝试篡改置顶规则" },
           ],
           expires: [staleStatus.entry.id, pinnedRule.entry.id],
@@ -283,6 +291,7 @@ test("RoomMemoryDistiller incrementally updates and expires non-pinned facts whi
 
     const updated = memoryStore.get(oldFact.entry.id, baseTs);
     assert.equal(updated?.content, "正在开发基于 Live2D 与 VRM 的数字角色项目");
+    assert.deepEqual(updated?.sources, [live2dRow], "an update keeps the row it was rewritten from");
     assert.equal(memoryStore.get(staleStatus.entry.id, baseTs), undefined);
     assert.equal(memoryStore.get(pinnedRule.entry.id, baseTs)?.content, "主人置顶规矩不可修改或过期");
   } finally {

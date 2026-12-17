@@ -38,6 +38,14 @@ export const DEFAULT_ROOM_MEMORY_MAX_ITEMS = 3;
  * Sized to hold two entries at the write cap; at 240 a single one already overflowed.
  */
 export const DEFAULT_ROOM_MEMORY_MAX_TOKENS = 540;
+/** Source rows kept per fact, so a later run can merge new ones without unbounded growth. */
+export const MAX_MEMORY_SOURCES = 8;
+/**
+ * How long a forgotten entry keeps blocking a re-distillation of its source rows.
+ * It only has to outlast the room history those rows live in, plus the time a later
+ * distillation run may still read them.
+ */
+export const TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export type RoomMemoryScope = "room" | "member";
 
@@ -47,10 +55,20 @@ export interface RoomMemoryEntry {
   readonly senderKey?: string;
   readonly content: string;
   readonly tags?: readonly string[];
+  /**
+   * `room_messages.id` rows this fact was distilled from, newest last, at most
+   * {@link MAX_MEMORY_SOURCES}. Absent on entries written before sources were recorded.
+   */
+  readonly sources?: readonly number[];
   readonly pinned: boolean;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly expiresAt: number | null;
+  /**
+   * Set when the entry was forgotten. The row stays so its sources keep blocking a
+   * re-distillation of the same rows; `content` is cleared at the same time.
+   */
+  readonly deletedAt: number | null;
 }
 
 export interface RoomMemoryStoreOptions {
@@ -69,6 +87,7 @@ export interface RememberMemoryInput {
   readonly senderKey?: string;
   readonly content: string;
   readonly tags?: readonly string[];
+  readonly sources?: readonly number[];
   readonly pinned?: boolean;
   readonly ttlMs?: number | null;
   readonly now?: number;
@@ -82,6 +101,8 @@ export interface ListMemoryOptions {
   readonly scope?: RoomMemoryScope;
   readonly senderKey?: string;
   readonly includeExpired?: boolean;
+  /** Include forgotten rows, whose cleared content only serves to block a re-distillation. */
+  readonly includeDeleted?: boolean;
   readonly now?: number;
 }
 
@@ -228,6 +249,23 @@ function normalizeTags(tags: readonly string[] | undefined): string[] | undefine
   return result.length > 0 ? result : undefined;
 }
 
+/**
+ * The `room_messages.id` rows an entry cites, deduplicated and capped at
+ * {@link MAX_MEMORY_SOURCES}, or `null` when the input is not a list of row ids.
+ * Rejecting here keeps a malformed citation from being persisted, because a file that
+ * fails this check on reload would drop the whole entry.
+ */
+function normalizeSources(raw: unknown): number[] | undefined | null {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) return null;
+  const seen = new Set<number>();
+  for (const item of raw) {
+    if (typeof item !== "number" || !Number.isSafeInteger(item) || item <= 0) return null;
+    seen.add(item);
+  }
+  return [...seen].slice(-MAX_MEMORY_SOURCES);
+}
+
 function freezeEntry(entry: RoomMemoryEntry): RoomMemoryEntry {
   return Object.freeze({
     id: entry.id,
@@ -235,10 +273,12 @@ function freezeEntry(entry: RoomMemoryEntry): RoomMemoryEntry {
     ...(entry.senderKey !== undefined ? { senderKey: entry.senderKey } : {}),
     content: entry.content,
     ...(entry.tags && entry.tags.length > 0 ? { tags: Object.freeze([...entry.tags]) } : {}),
+    ...(entry.sources && entry.sources.length > 0 ? { sources: Object.freeze([...entry.sources]) } : {}),
     pinned: entry.pinned,
     createdAt: entry.createdAt,
     updatedAt: entry.updatedAt,
     expiresAt: entry.expiresAt,
+    deletedAt: entry.deletedAt,
   });
 }
 
@@ -255,7 +295,11 @@ function parsePersistedEntry(raw: unknown, maxContentChars: number): RoomMemoryE
   if (obj.scope === "room" && obj.senderKey !== undefined) return null;
   if (typeof obj.content !== "string") return null;
   const content = normalizeContent(obj.content);
-  if (!content || content.includes("\0") || content.length > maxContentChars) return null;
+  // A forgotten entry keeps its row with the content cleared, so an empty body is valid there.
+  const deletedAt = obj.deletedAt === undefined || obj.deletedAt === null ? null : obj.deletedAt;
+  if (deletedAt !== null && !isSafeNonNegativeInt(deletedAt)) return null;
+  if (content.includes("\0") || content.length > maxContentChars) return null;
+  if (!content && deletedAt === null) return null;
   if (typeof obj.pinned !== "boolean") return null;
   if (!isSafeNonNegativeInt(obj.createdAt) || !isSafeNonNegativeInt(obj.updatedAt)) return null;
   if (obj.expiresAt !== null && !isSafeNonNegativeInt(obj.expiresAt)) return null;
@@ -266,20 +310,32 @@ function parsePersistedEntry(raw: unknown, maxContentChars: number): RoomMemoryE
     tags = normalizeTags(obj.tags);
   }
 
+  let sources: number[] | undefined;
+  if (obj.sources !== undefined) {
+    const parsed = normalizeSources(obj.sources);
+    if (parsed === null) return null;
+    sources = parsed;
+  }
+
   return freezeEntry({
     id: obj.id,
     scope: obj.scope,
     ...(obj.scope === "member" ? { senderKey: obj.senderKey as string } : {}),
     content,
     ...(tags ? { tags } : {}),
+    ...(sources && sources.length > 0 ? { sources } : {}),
     pinned: obj.pinned,
     createdAt: obj.createdAt,
     updatedAt: obj.updatedAt,
     expiresAt: obj.expiresAt,
+    deletedAt,
   });
 }
 
 function isExpired(entry: RoomMemoryEntry, now: number): boolean {
+  // A tombstone outlives its own TTL: it only needs to outlast the rows it came from,
+  // and the room history those rows live in is kept for the same window.
+  if (entry.deletedAt !== null) return now - entry.deletedAt >= TOMBSTONE_RETENTION_MS;
   return entry.expiresAt !== null && entry.expiresAt <= now;
 }
 
@@ -391,6 +447,8 @@ export function selectRelevantMemories(options: SelectRelevantMemoriesOptions): 
 
   const eligible: Array<{ entry: RoomMemoryEntry; score: number }> = [];
   for (const entry of options.entries) {
+    // A forgotten entry holds no content; it exists only to block a re-distillation.
+    if (entry.deletedAt !== null) continue;
     if (entry.scope === "member" && (!senderKey || entry.senderKey !== senderKey)) continue;
     if (isExpired(entry, now)) continue;
     if (!entryPermits(entry, options.permitsText)) continue;
@@ -440,6 +498,7 @@ export function formatMemberProfileBlock(
 ): string {
   const lines: string[] = [];
   for (const entry of entries) {
+    if (entry.deletedAt !== null) continue;
     if (entry.scope !== "member") continue;
     if (!entryPermits(entry, options.permitsText)) continue;
     lines.push(`- ${entry.content}（${formatShanghaiDate(entry.updatedAt)} 记）`);
@@ -455,6 +514,7 @@ export function formatRoomMemoryBlock(
 ): string {
   const lines: string[] = [];
   for (const entry of entries) {
+    if (entry.deletedAt !== null) continue;
     if (entry.scope !== "room") continue;
     if (!entryPermits(entry, options.permitsText)) continue;
     lines.push(`- ${entry.content}`);
@@ -483,6 +543,7 @@ export function selectPromptMemories(options: SelectPromptMemoriesOptions): Sele
   const roomCandidates: Array<{ entry: RoomMemoryEntry; overlap: number }> = [];
 
   for (const entry of options.entries) {
+    if (entry.deletedAt !== null) continue;
     if (isExpired(entry, now)) continue;
     if (!entryPermits(entry, options.permitsText)) continue;
     const overlap = keywordOverlapScore(options.queryText, queryTerms, entry);
@@ -549,6 +610,7 @@ export function formatMemoryBlock(
 ): string {
   const lines: string[] = [];
   for (const entry of entries) {
+    if (entry.deletedAt !== null) continue;
     if (!entryPermits(entry, options.permitsText)) continue;
     const prefix = entry.scope === "room" ? "[群]" : "[成员]";
     lines.push(`- ${prefix} ${entry.content}`);
@@ -563,7 +625,7 @@ export function formatMemorySummary(
   options: { readonly maxItems?: number; readonly permitsText?: (text: string) => boolean } = {},
 ): string {
   const maxItems = options.maxItems ?? 15;
-  const visible = entries.filter(entry => entryPermits(entry, options.permitsText));
+  const visible = entries.filter(entry => entry.deletedAt === null && entryPermits(entry, options.permitsText));
   if (visible.length === 0) return "当前暂无长期记忆。";
   const shown = visible.slice(0, Math.max(1, maxItems));
   const lines = shown.map(entry => {
@@ -724,6 +786,11 @@ export class RoomMemoryStore {
     return this.entries.length !== before;
   }
 
+  /** Entries that still hold a fact. A forgotten row only blocks a re-distillation. */
+  private liveCount(): number {
+    return this.entries.filter(entry => entry.deletedAt === null).length;
+  }
+
   /** Saves or deduplicates/upserts a scoped memory entry with fail-closed privacy gating. */
   remember(input: RememberMemoryInput): RememberMemoryResult {
     if (input.scope !== "room" && input.scope !== "member") {
@@ -761,6 +828,11 @@ export class RoomMemoryStore {
       return Object.freeze({ ok: false, reason: "invalid-input" });
     }
 
+    const sources = normalizeSources(input.sources);
+    if (sources === null) {
+      return Object.freeze({ ok: false, reason: "invalid-input" });
+    }
+
     const now = input.now ?? this.now();
     this.dropExpired(now);
 
@@ -768,6 +840,7 @@ export class RoomMemoryStore {
     const existingIndex = this.entries.findIndex(entry =>
       entry.scope === input.scope
       && entry.senderKey === input.senderKey
+      && entry.deletedAt === null
       && canonicalContentKey(entry.content) === canonical);
 
     const resolveExpiry = (pinned: boolean): number | null => {
@@ -781,16 +854,23 @@ export class RoomMemoryStore {
       const existing = this.entries[existingIndex]!;
       const pinned = input.pinned ?? existing.pinned;
       const mergedTags = tags ?? existing.tags;
+      // An update carries its own sources forward; the older ones stay so a later
+      // re-distillation of the original rows is still blocked.
+      const mergedSources = sources
+        ? [...new Set([...(existing.sources ?? []), ...sources])].slice(-MAX_MEMORY_SOURCES)
+        : existing.sources;
       const updated = freezeEntry({
         id: existing.id,
         scope: existing.scope,
         ...(existing.senderKey !== undefined ? { senderKey: existing.senderKey } : {}),
         content,
         ...(mergedTags ? { tags: mergedTags } : {}),
+        ...(mergedSources && mergedSources.length > 0 ? { sources: mergedSources } : {}),
         pinned,
         createdAt: existing.createdAt,
         updatedAt: now,
         expiresAt: resolveExpiry(pinned),
+        deletedAt: existing.deletedAt,
       });
       this.entries[existingIndex] = updated;
       this.persist();
@@ -800,8 +880,9 @@ export class RoomMemoryStore {
     const pinned = input.pinned === true;
     // A full pool refuses a new entry instead of dropping the oldest one: the oldest may
     // still be true, and only the writer knows which fact it replaced. An update to an
-    // existing entry is unaffected, so the pool still changes through update/expire.
-    if (this.entries.length >= this.maxEntries) {
+    // existing entry is unaffected, so the pool still changes through update/expire. A
+    // forgotten row is not part of the pool: it holds no content a new entry could crowd out.
+    if (this.liveCount() >= this.maxEntries) {
       return Object.freeze({ ok: false, reason: "capacity" });
     }
     const created = freezeEntry({
@@ -810,10 +891,12 @@ export class RoomMemoryStore {
       ...(input.scope === "member" ? { senderKey: input.senderKey } : {}),
       content,
       ...(tags ? { tags } : {}),
+      ...(sources && sources.length > 0 ? { sources } : {}),
       pinned,
       createdAt: now,
       updatedAt: now,
       expiresAt: resolveExpiry(pinned),
+      deletedAt: null,
     });
 
     this.entries.push(created);
@@ -823,7 +906,7 @@ export class RoomMemoryStore {
 
   get(id: string, now = this.now()): RoomMemoryEntry | undefined {
     if (this.dropExpired(now)) this.persist();
-    return this.entries.find(entry => entry.id === id);
+    return this.entries.find(entry => entry.id === id && entry.deletedAt === null);
   }
 
   list(options: ListMemoryOptions = {}): readonly RoomMemoryEntry[] {
@@ -832,6 +915,9 @@ export class RoomMemoryStore {
       this.persist();
     }
     const filtered = this.entries.filter(entry => {
+      // A tombstone is never listed: it holds no content and exists only to block a
+      // re-distillation of the rows it came from.
+      if (entry.deletedAt !== null && !options.includeDeleted) return false;
       if (!options.includeExpired && isExpired(entry, now)) return false;
       if (options.scope !== undefined && entry.scope !== options.scope) return false;
       if (options.senderKey !== undefined && entry.senderKey !== options.senderKey) return false;
@@ -853,6 +939,8 @@ export class RoomMemoryStore {
       return null;
     }
     const existing = this.entries[index]!;
+    // Pinning a forgotten row would make it permanent, which is the opposite of forgetting it.
+    if (existing.deletedAt !== null) return null;
     const updated = freezeEntry({
       ...existing,
       pinned,
@@ -870,7 +958,7 @@ export class RoomMemoryStore {
     const query = normalizeContent(idOrKeyword);
     if (!query) {
       if (expiredRemoved) this.persist();
-      return Object.freeze({ removed: Object.freeze([]), remaining: this.entries.length });
+      return Object.freeze({ removed: Object.freeze([]), remaining: this.liveCount() });
     }
 
     const byId = MEMORY_ID_PATTERN.test(query);
@@ -879,6 +967,12 @@ export class RoomMemoryStore {
     const kept: RoomMemoryEntry[] = [];
 
     for (const entry of this.entries) {
+      // An already-forgotten row is a tombstone: it holds no content to match and exists
+      // only so its sources keep blocking a re-distillation of the same rows.
+      if (entry.deletedAt !== null) {
+        kept.push(entry);
+        continue;
+      }
       const scopeMatches = options.scope === undefined || entry.scope === options.scope;
       const senderMatches = options.senderKey === undefined || entry.senderKey === options.senderKey;
       const queryMatches = byId
@@ -887,7 +981,11 @@ export class RoomMemoryStore {
           || (entry.tags?.some(tag => tag.toLowerCase().includes(lower)) ?? false));
 
       if (scopeMatches && senderMatches && queryMatches) {
+        // The row stays with its content cleared, so the same rows cannot produce the
+        // fact again. `removed` still reports what the caller asked to forget.
+        const tombstone = freezeEntry({ ...entry, content: "", tags: undefined, pinned: false, updatedAt: now, deletedAt: now });
         removed.push(entry);
+        kept.push(tombstone);
       } else {
         kept.push(entry);
       }
@@ -900,7 +998,7 @@ export class RoomMemoryStore {
 
     return Object.freeze({
       removed: Object.freeze(removed),
-      remaining: this.entries.length,
+      remaining: this.liveCount(),
     });
   }
 
@@ -915,7 +1013,13 @@ export class RoomMemoryStore {
   /** Updates a non-pinned memory entry in place with fail-closed privacy checks. */
   updateById(
     id: string,
-    input: { readonly content: string; readonly tags?: readonly string[]; readonly ttlMs?: number | null; readonly now?: number },
+    input: {
+      readonly content: string;
+      readonly tags?: readonly string[];
+      readonly sources?: readonly number[];
+      readonly ttlMs?: number | null;
+      readonly now?: number;
+    },
   ): RememberMemoryResult {
     const now = input.now ?? this.now();
     const expiredRemoved = this.dropExpired(now);
@@ -925,7 +1029,8 @@ export class RoomMemoryStore {
       return Object.freeze({ ok: false, reason: "invalid-input" });
     }
     const existing = this.entries[index]!;
-    if (existing.pinned) {
+    // A forgotten row has no content to update: rewriting it would bring the fact back.
+    if (existing.pinned || existing.deletedAt !== null) {
       if (expiredRemoved) this.persist();
       return Object.freeze({ ok: false, reason: "invalid-input" });
     }
@@ -951,10 +1056,20 @@ export class RoomMemoryStore {
     if (ttlMs !== null && (!Number.isSafeInteger(ttlMs) || ttlMs <= 0)) {
       return Object.freeze({ ok: false, reason: "invalid-input" });
     }
+    const sources = normalizeSources(input.sources);
+    if (sources === null) {
+      return Object.freeze({ ok: false, reason: "invalid-input" });
+    }
+    // An update carries its own sources forward; the older ones stay so a later
+    // re-distillation of the original rows is still blocked.
+    const mergedSources = sources
+      ? [...new Set([...(existing.sources ?? []), ...sources])].slice(-MAX_MEMORY_SOURCES)
+      : existing.sources;
     const updated = freezeEntry({
       ...existing,
       content,
       tags,
+      sources: mergedSources,
       updatedAt: now,
       expiresAt: ttlMs !== null ? now + ttlMs : existing.expiresAt,
     });
@@ -967,7 +1082,7 @@ export class RoomMemoryStore {
   expireById(id: string, now = this.now()): boolean {
     const expiredRemoved = this.dropExpired(now);
     const index = this.entries.findIndex(entry => entry.id === id);
-    if (index < 0 || this.entries[index]!.pinned) {
+    if (index < 0 || this.entries[index]!.pinned || this.entries[index]!.deletedAt !== null) {
       if (expiredRemoved) this.persist();
       return false;
     }

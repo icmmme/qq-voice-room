@@ -5,14 +5,18 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { estimateTokens } from "../src/prompting/token-estimate.js";
 import {
+  formatMemberProfileBlock,
   formatMemoryBlock,
   formatMemorySummary,
   isValidSenderKey,
+  MAX_MEMORY_SOURCES,
   parseMemoryCommand,
   ROOM_MEMORY_FILE,
   ROOM_MEMORY_SCHEMA_VERSION,
   RoomMemoryStore,
+  selectPromptMemories,
   selectRelevantMemories,
+  TOMBSTONE_RETENTION_MS,
 } from "../src/voice-room/memory.js";
 
 function makeTempDir(t: TestContext): string {
@@ -95,6 +99,119 @@ test("RoomMemoryStore CRUD, scoped isolation, pinning, and reload persistence", 
   const forgetByKeyword = reloaded.forget("乌龙茶", { scope: "member" });
   assert.equal(forgetByKeyword.removed.length, 1);
   assert.equal(forgetByKeyword.remaining, 0);
+
+  // Forgetting clears the text but keeps the row, so nothing lists or injects it any more.
+  assert.equal(reloaded.list().length, 0);
+  assert.equal(reloaded.list({ includeDeleted: true }).length, 2);
+  assert.equal(reloaded.get(roomRes.entry.id), undefined);
+  assert.equal(reloaded.forget(roomRes.entry.id).removed.length, 0, "a forgotten row cannot be forgotten twice");
+  for (const tombstone of reloaded.list({ includeDeleted: true })) {
+    assert.equal(tombstone.content, "");
+    assert.equal(tombstone.pinned, false);
+    assert.ok(tombstone.deletedAt !== null);
+  }
+});
+
+test("RoomMemoryStore sources are validated, merged on update, and survive a reload", t => {
+  const dir = makeTempDir(t);
+  const clock = 1_700_000_000_000;
+  const store = new RoomMemoryStore(dir, { now: () => clock, defaultTtlMs: null });
+
+  for (const bad of [[0], [-1], [1.5], ["3"], [Number.MAX_SAFE_INTEGER + 2], "3" as unknown]) {
+    const refused = store.remember({ scope: "member", senderKey: "member-a1b2c3d4e5f60718", content: "偏好：只用 Rust", sources: bad as number[] });
+    assert.equal(refused.ok, false, `a citation that is not a row id is refused: ${JSON.stringify(bad)}`);
+  }
+
+  const created = store.remember({
+    scope: "member", senderKey: "member-a1b2c3d4e5f60718", content: "偏好：只用 Rust", sources: [3, 5, 3],
+  });
+  assert.equal(created.ok, true);
+  if (!created.ok) throw new Error("expected ok");
+  assert.deepEqual(created.entry.sources, [3, 5], "a duplicate row is kept once");
+
+  // A later distillation of other rows merges into the same entry and keeps the older rows.
+  const merged = store.remember({
+    scope: "member", senderKey: "member-a1b2c3d4e5f60718", content: "偏好：只用 Rust", sources: [9],
+  });
+  assert.equal(merged.ok && merged.action, "updated");
+  assert.deepEqual(merged.ok ? merged.entry.sources : undefined, [3, 5, 9]);
+
+  const grown = store.updateById(created.entry.id, { content: "偏好：Rust 加 Tokio", sources: [11] });
+  assert.equal(grown.ok, true);
+  assert.deepEqual(grown.ok ? grown.entry.sources : undefined, [3, 5, 9, 11]);
+
+  // The cap keeps the newest rows, and a reload reads the citations back.
+  const capped = store.updateById(created.entry.id, { content: "偏好：Rust 加 Tokio", sources: [12, 13, 14, 15, 16, 17] });
+  assert.equal(capped.ok ? capped.entry.sources?.length : undefined, MAX_MEMORY_SOURCES);
+  assert.equal(capped.ok ? capped.entry.sources?.at(-1) : undefined, 17);
+  assert.equal(store.updateById(created.entry.id, { content: "偏好：Rust 加 Tokio", sources: [0] }).ok, false);
+
+  const reloaded = new RoomMemoryStore(dir, { now: () => clock, defaultTtlMs: null });
+  assert.deepEqual(reloaded.get(created.entry.id)?.sources, capped.ok ? capped.entry.sources : undefined);
+});
+
+/**
+ * Forget as Joye's soft delete: the row stays with its text cleared, so the rows it came
+ * from cannot be distilled into the same fact again, while nothing lists or injects it.
+ */
+test("RoomMemoryStore forgets softly: the row stops counting, stops injecting, and cannot come back", t => {
+  const dir = makeTempDir(t);
+  const clock = 1_700_000_000_000;
+  const store = new RoomMemoryStore(dir, { now: () => clock, defaultTtlMs: null, maxEntries: 1 });
+  const senderKey = "member-a1b2c3d4e5f60718";
+
+  const first = store.remember({ scope: "member", senderKey, content: "偏好：只用 Rust", sources: [7] });
+  assert.equal(first.ok, true);
+  if (!first.ok) throw new Error("expected ok");
+
+  const forgotten = store.forget(first.entry.id);
+  assert.equal(forgotten.removed.length, 1);
+  // Storage normalizes with NFKC, so the full-width colon comes back in its half-width form.
+  assert.equal(forgotten.removed[0]?.content, "偏好:只用 Rust", "the caller still sees what it asked to forget");
+  assert.equal(forgotten.remaining, 0);
+
+  const tombstone = store.list({ includeDeleted: true })[0]!;
+  assert.equal(tombstone.content, "");
+  assert.equal(tombstone.tags, undefined);
+  assert.deepEqual(tombstone.sources, [7], "the rows stay, so the fact cannot be distilled again");
+  assert.equal(tombstone.deletedAt, clock);
+
+  // Nothing lists, injects, or reaches it any more.
+  assert.deepEqual(store.list(), []);
+  assert.equal(store.get(first.entry.id), undefined);
+  assert.equal(formatMemoryBlock(store.list()), "");
+  assert.equal(formatMemberProfileBlock(store.list({ includeDeleted: true })), "");
+  assert.equal(formatMemorySummary(store.list({ includeDeleted: true })), "当前暂无长期记忆。");
+  assert.deepEqual(selectRelevantMemories({ entries: store.list({ includeDeleted: true }), queryText: "Rust", senderKey, now: clock }), []);
+  assert.deepEqual(selectPromptMemories({ entries: store.list({ includeDeleted: true }), queryText: "Rust", senderKey, now: clock }).memberProfile, []);
+
+  // A forgotten row cannot be edited, pinned, expired, or forgotten into something else.
+  assert.equal(store.updateById(first.entry.id, { content: "偏好：改回 TypeScript" }).ok, false);
+  assert.equal(store.pin(first.entry.id, true), null);
+  assert.equal(store.expireById(first.entry.id), false);
+  assert.equal(store.forget(first.entry.id).removed.length, 0);
+  assert.equal(store.forget("Rust").removed.length, 0, "its cleared text no longer matches a keyword");
+  assert.equal(store.list({ includeDeleted: true })[0]?.content, "");
+
+  // A forgotten row is outside the pool, so a full pool still accepts a new fact.
+  const second = store.remember({ scope: "member", senderKey, content: "目标：转做 Agent 方向", sources: [8] });
+  assert.equal(second.ok, true, "a tombstone does not take a slot");
+  assert.equal(store.remember({ scope: "member", senderKey, content: "近况：在写网关", sources: [9] }).ok, false, "the pool is full again");
+
+  // Re-remembering the same text makes a new entry: the tombstone is not revived.
+  const again = store.forget(second.ok ? second.entry.id : "");
+  assert.equal(again.removed.length, 1);
+  const revived = store.remember({ scope: "member", senderKey, content: "目标：转做 Agent 方向", sources: [8] });
+  assert.equal(revived.ok && revived.action, "created");
+  assert.equal(revived.ok ? revived.entry.deletedAt : undefined, null);
+
+  // A tombstone outlives its own TTL and is only dropped after the retention window.
+  const withTtl = new RoomMemoryStore(makeTempDir(t), { now: () => clock, defaultTtlMs: 1_000 });
+  const expiring = withTtl.remember({ scope: "room", content: "群约：周六打麻将", sources: [4] });
+  if (!expiring.ok) throw new Error("expected ok");
+  withTtl.forget(expiring.entry.id);
+  assert.equal(withTtl.list({ includeDeleted: true, now: clock + 5_000 }).length, 1, "the row outlives the TTL it had");
+  assert.equal(withTtl.list({ includeDeleted: true, now: clock + TOMBSTONE_RETENTION_MS }).length, 0);
 });
 
 test("RoomMemoryStore deduplicates/upserts, refuses a full pool, and expires TTL entries", t => {
@@ -271,6 +388,7 @@ test("selectRelevantMemories ranks by keyword + recency, isolates member scope, 
       createdAt: now - 10 * 86_400_000,
       updatedAt: now - 10 * 86_400_000,
       expiresAt: null,
+      deletedAt: null,
     },
     {
       id: "mem-00000002",
@@ -280,6 +398,7 @@ test("selectRelevantMemories ranks by keyword + recency, isolates member scope, 
       createdAt: now - 1_000,
       updatedAt: now - 1_000,
       expiresAt: null,
+      deletedAt: null,
     },
     {
       id: "mem-00000003",
@@ -290,6 +409,7 @@ test("selectRelevantMemories ranks by keyword + recency, isolates member scope, 
       createdAt: now - 5_000,
       updatedAt: now - 5_000,
       expiresAt: null,
+      deletedAt: null,
     },
     {
       id: "mem-00000004",
@@ -300,6 +420,7 @@ test("selectRelevantMemories ranks by keyword + recency, isolates member scope, 
       createdAt: now - 1_000,
       updatedAt: now - 1_000,
       expiresAt: null,
+      deletedAt: null,
     },
     {
       id: "mem-00000005",
@@ -309,6 +430,7 @@ test("selectRelevantMemories ranks by keyword + recency, isolates member scope, 
       createdAt: now - 50_000,
       updatedAt: now - 50_000,
       expiresAt: now - 1,
+      deletedAt: null,
     },
   ];
 

@@ -8,6 +8,7 @@ import { RoomMemoryStore, selectRelevantMemories } from "../src/voice-room/memor
 import {
   buildMemoryDistillPrompt,
   MEMORY_DISTILL_CURSOR_FILE,
+  parseDistilledMemoryOps,
   parseDistilledMemories,
   RoomMemoryDistiller,
   type MemoryDistillResult,
@@ -17,6 +18,11 @@ import { RoomStore, type RoomQueuePolicy } from "../src/voice-room/store.js";
 import type { RoomConfig, RoomInput, RoomMessage } from "../src/voice-room/types.js";
 
 const QUEUE: RoomQueuePolicy = { capacity: 20, memberLimit: 20, memberWindowMs: 1000, ttlMs: 10000 };
+
+/** The `[#123]` row ids the distill prompt showed, so a fake reply can cite real rows. */
+function citedRowIds(userMessage: string): number[] {
+  return [...userMessage.matchAll(/\[#(\d+)\]/g)].map(match => Number(match[1]));
+}
 
 function makeRoomConfig(): RoomConfig {
   return {
@@ -60,8 +66,10 @@ test("buildMemoryDistillPrompt and parseDistilledMemories anonymize speakers and
   assert.equal(built.eligibleCount, 2);
   assert.equal(built.slotToSenderKey.get("M1"), senderA);
   assert.equal(built.slotToSenderKey.get("M2"), undefined);
-  assert.ok(built.userMessage.includes("M1：我主力用 Rust 和 Tokio 写网关"));
-  assert.ok(built.userMessage.includes("Bot(luna)：收到,每周五晚九点记得代码走查"));
+  assert.ok(built.userMessage.includes("[#3] M1：我主力用 Rust 和 Tokio 写网关"));
+  assert.ok(built.userMessage.includes("[#4] Bot(luna)：收到,每周五晚九点记得代码走查"));
+  // Only the rows actually shown may be cited: the skipped rows never reach the prompt.
+  assert.deepEqual([...built.batchRowIds], [3, 4]);
   assert.equal(built.userMessage.includes(senderA), false, "prompt must not leak member HMAC hash");
   assert.equal(built.userMessage.includes("/room"), false);
   assert.equal(built.userMessage.includes("INTERNAL_FORBIDDEN_MARKER"), false);
@@ -70,7 +78,7 @@ test("buildMemoryDistillPrompt and parseDistilledMemories anonymize speakers and
   {
     "memories": [
       { "scope": "room", "content": "群里每周五晚九点准时组织代码走查", "tags": ["代码走查", "例行"] },
-      { "scope": "member", "speaker": "M1", "content": "主力技术栈为 Rust 与 Tokio", "tags": ["Rust"] },
+      { "scope": "member", "speaker": "M1", "content": "主力技术栈为 Rust 与 Tokio", "tags": ["Rust"], "sources": [3] },
       { "scope": "member", "speaker": "M99", "content": "未知槽位应被丢弃的记忆条目" },
       { "scope": "room", "content": "太短" },
       { "scope": "room", "content": "包含 INTERNAL_FORBIDDEN_MARKER 的不合规条目" },
@@ -92,6 +100,21 @@ test("buildMemoryDistillPrompt and parseDistilledMemories anonymize speakers and
     tags: ["Rust"],
   });
 
+  // The distiller checks citations against the batch it actually showed.
+  const cited = parseDistilledMemoryOps(rawJson, built.slotToSenderKey, new Set(), undefined, 4, built.batchRowIds);
+  assert.deepEqual(cited.memories.map(entry => entry.sources), [[3]]);
+  const fact = { scope: "member", speaker: "M1", content: "主力技术栈为 Rust 与 Tokio" };
+  for (const bad of [{ sources: [5] }, {}, { sources: ["3"] }, { sources: [] }]) {
+    assert.equal(
+      parseDistilledMemoryOps(JSON.stringify({ memories: [{ ...fact, ...bad }] }), built.slotToSenderKey, new Set(), undefined, 4, built.batchRowIds).memories.length,
+      0,
+      "a row outside this batch, a missing citation, and a non-numeric citation are all dropped",
+    );
+  }
+  // A row a forgotten fact already used must not produce a new fact.
+  const blocked = parseDistilledMemoryOps(rawJson, built.slotToSenderKey, new Set(), undefined, 4, built.batchRowIds, new Set([3]));
+  assert.equal(blocked.memories.length, 0);
+
   // Unpinned room entries must never enter distiller allowedUpdateIds.
   const withExisting = buildMemoryDistillPrompt(rows, undefined, [
     {
@@ -103,6 +126,7 @@ test("buildMemoryDistillPrompt and parseDistilledMemories anonymize speakers and
       createdAt: baseTs,
       updatedAt: baseTs,
       expiresAt: null,
+      deletedAt: null,
     },
     {
       id: "mem-mem12345",
@@ -114,6 +138,7 @@ test("buildMemoryDistillPrompt and parseDistilledMemories anonymize speakers and
       createdAt: baseTs,
       updatedAt: baseTs,
       expiresAt: null,
+      deletedAt: null,
     },
   ]);
   assert.equal(withExisting.allowedUpdateIds.has("mem-room1234"), false);
@@ -158,12 +183,13 @@ test("RoomMemoryDistiller extracts L3/L4 entries, persists cursor, preserves pin
       generate: async (_sys, userMsg) => {
         genCalls++;
         if (shouldFail) throw new Error("transient-llm-error");
-        const m = /(M\d+)：我平时后端只用 Go/.exec(userMsg);
-        const speakerSlot = m?.[1] ?? "M1";
+        const m = /\[#(\d+)\] (M\d+)：我平时后端只用 Go/.exec(userMsg);
+        const speakerSlot = m?.[2] ?? "M1";
+        const sources = m ? [Number(m[1])] : citedRowIds(userMsg);
         return JSON.stringify({
           memories: [
             { scope: "room", content: "群里计划下个月统一迁移到 Node 24", tags: ["Node24"] },
-            { scope: "member", speaker: speakerSlot, content: "后端主力语言是 Go 和 PostgreSQL", tags: ["Go", "PostgreSQL"] },
+            { scope: "member", speaker: speakerSlot, content: "后端主力语言是 Go 和 PostgreSQL", tags: ["Go", "PostgreSQL"], sources },
           ],
         });
       },
@@ -192,6 +218,7 @@ test("RoomMemoryDistiller extracts L3/L4 entries, persists cursor, preserves pin
     const all = memoryStore.list({ now });
     assert.equal(all.length, 2);
     assert.equal(all.some(e => e.pinned && e.content.includes("群主手动置顶")), true);
+    assert.deepEqual(all.find(e => e.scope === "member")?.sources, [2], "the profile records the rows it came from");
 
     // Select memories for user 20001 includes manual room fact and 20001's member profile, never dropped Node 24 noise
     const selectedForA = selectRelevantMemories({
@@ -217,6 +244,38 @@ test("RoomMemoryDistiller extracts L3/L4 entries, persists cursor, preserves pin
     // 3. Subsequent distillNow without new messages returns null without calling LLM
     assert.equal(await distiller.distillNow({ force: true }), null);
     assert.equal(genCalls, 2);
+
+    // 4. Forgetting the profile keeps its rows blocked: the same conversation cannot
+    //    bring the fact back, and the forgotten row is never offered as an update target.
+    const profile = memoryStore.list({ now }).find(e => e.scope === "member");
+    assert.ok(profile);
+    assert.equal(memoryStore.forget(profile.id, { now }).removed.length, 1);
+
+    store.appendUser(makeRoomInput("d5", "我平时后端只用 Go 和 PostgreSQL", [], "20001"), baseTs + 5000);
+    let replayPrompt = "";
+    const replay = new RoomMemoryDistiller({
+      dataDir: join(dir, "replay"),
+      store,
+      memoryStore,
+      permitsText: text => !text.includes("SECRET_DO_NOT_SAVE"),
+      now: () => now,
+      minMessages: 1,
+      cooldownMs: 0,
+      generate: async (_sys, userMsg) => {
+        replayPrompt = userMsg;
+        return JSON.stringify({
+          memories: [
+            { scope: "member", speaker: "M1", content: "后端主力语言是 Go 和 PostgreSQL", sources: citedRowIds(userMsg) },
+          ],
+        });
+      },
+    });
+    const replayed = await replay.distillNow({ force: true });
+    assert.ok(replayed);
+    assert.equal(replayed.savedMember, 0, "the forgotten fact is not distilled again from the same rows");
+    assert.equal(replayed.skipped, 0, "it is dropped as blocked, not written and skipped");
+    assert.equal(replayPrompt.includes(profile.id), false, "a forgotten row is never offered for update");
+    assert.equal(memoryStore.list({ now }).some(e => e.content.includes("Go")), false);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -252,7 +311,7 @@ test("VoiceRoom lifecycle idle activity triggers distillation and stops cleanly 
         const m = /(M\d+)：我平时主要写 TypeScript/.exec(userMsg);
         return JSON.stringify({
           memories: [
-            { scope: "member", speaker: m?.[1] ?? "M1", content: "主力开发语言是 TypeScript" },
+            { scope: "member", speaker: m?.[1] ?? "M1", content: "主力开发语言是 TypeScript", sources: citedRowIds(userMsg) },
           ],
         });
       },
@@ -330,7 +389,7 @@ test("the distiller stops at its daily call budget and gets a fresh one the next
     maxRunsPerDay: 2,
     generate: async () => {
       genCalls++;
-      return JSON.stringify({ memories: [{ scope: "member", speaker: "M1", content: `第 ${genCalls} 次提炼的后端偏好`, tags: ["Go"] }] });
+      return JSON.stringify({ memories: [{ scope: "member", speaker: "M1", content: `第 ${genCalls} 次提炼的后端偏好`, tags: ["Go"], sources: [1] }] });
     },
   });
 
