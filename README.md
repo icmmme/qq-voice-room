@@ -28,7 +28,8 @@ npm.cmd run demo
 
 1. 复制 `.env.example` 为 `.env`，将 `examples/voice-room/` 复制到 `local/voice-room/`。把 `ROOM_CONFIG` 设为 `local/voice-room/room.example.json`，在 JSON 中填写群号、房主 QQ 号、两个角色各自账号信息及独立 `dataDir`（公开人设路径相对于该 JSON）。
 2. 在 `.env` 中配置模型接口（`PA_BASE_URL`、`PA_MODEL`、`PA_API_KEY`，可选配 `PA_FALLBACK_BASE_URL` / `PA_FALLBACK_MODEL` / `PA_FALLBACK_API_KEY` 作为主路异常时的备用回退路线）与两组独立的 `ROOM_QQ_*_TOKEN`；可选配置联网搜索密钥（`EXA_API_KEY` / `TAVILY_API_KEY` / `BOCHA_API_KEY`）、独立视觉模型（`PA_VISION_MODEL`）、Fish Audio（`FISH_*`，并将 `deliveryMode` 改为 `both`）或每日技术词卡（`DIGEST_*`）。
-   - `PA_CONTEXT_WINDOW`：模型的上下文窗口，不设时默认 32768。**这个默认值远小于多数模型的实际窗口**（本地 Magpie 网关的 `group/voice-room` 声明为 1000000），不配就等于只用了模型能力的一小部分。超过 262144 时必须同时设 `PA_CONTEXT_WINDOW_VERIFIED=true`，否则启动报错。
+   - `PA_CONTEXT_WINDOW`：模型的上下文窗口，不设时默认 32768。**这个默认值远小于多数模型的实际窗口**（本地 Magpie 网关的 `group/voice-room` 声明为 1000000），不配就等于只用了模型能力的一小部分。
+   - `PA_CONTEXT_WINDOW_VERIFIED`：声明上面这个值已经核对过。**不设它，窗口会被静默砍到 65536**；超过 262144 时不设则启动报错。两个变量要一起设，例如 `PA_CONTEXT_WINDOW=128000` 与 `PA_CONTEXT_WINDOW_VERIFIED=true` 配对才真的生效 128000。
    - `PA_THINKING`：推理档位，取值 `off`（默认，不发推理参数）、`low`、`high`，主对话与后台蒸馏/压缩/翻译同档。
 3. 两个 NapCat 账号使用 OneBot v11 Universal 反向 WebSocket（array 消息格式），默认分别连接到 `ws://127.0.0.1:3011/room/account-a` 与 `ws://127.0.0.1:3011/room/account-b`（Docker bridge 场景可通过 `ROOM_WS_HOST` 绑定私网 IP）。
 4. 在仓库根目录运行 `npm run room:doctor` 校验配置，确认无误后运行 `npm run room:qq` 启动服务。
