@@ -9,7 +9,7 @@
  * the prose around it.
  */
 
-import { cueAttachedAt, maskDigitRuns, replaceLabeledIds, replaceQqIds } from "./redaction.js";
+import { cueAttachedAt, maskDigitRuns, maskPrivateByKind, replaceLabeledIds, replaceQqIds } from "./redaction.js";
 import { filterOutput } from "./output-filter.js";
 
 /** What each kind of hidden part is called in the output, so a reader knows what was removed. */
@@ -17,7 +17,17 @@ export const DESENSITIZE_LABELS = Object.freeze({
   phone: "[手机号]",
   qq: "QQ[QQ号]",
   digit: "[数字]",
+  idCard: "[身份证]",
+  bankCard: "[银行卡]",
+  streetAddress: "[地址]",
   secretParam: "[已隐藏]",
+} as const);
+
+/** The rule-layer categories this layer labels itself, before its own digit rules run. */
+const STRUCTURED_LABELS = Object.freeze({
+  id_card: DESENSITIZE_LABELS.idCard,
+  bank_card: DESENSITIZE_LABELS.bankCard,
+  street_address: DESENSITIZE_LABELS.streetAddress,
 } as const);
 
 /** Honest limits of this layer, for an operator or a reviewer. */
@@ -110,12 +120,16 @@ function maskUrl(url: string): string {
  * the shape filters for paths, credentials, tokens and e-mail run last.
  */
 export function desensitizeText(raw: string): string {
+  // Structured identifiers first, labelled by what the rule layer says they are: the
+  // digit rules below would otherwise report an id card or a card number as a plain
+  // number, and a street address as prose.
+  const text = maskPrivateByKind(raw, STRUCTURED_LABELS, DESENSITIZE_LABELS.digit);
   let out = "";
   let last = 0;
-  for (const match of raw.matchAll(URL_RE)) {
+  for (const match of text.matchAll(URL_RE)) {
     const index = match.index ?? 0;
-    out += maskDigits(raw.slice(last, index)) + maskUrl(match[0]);
+    out += maskDigits(text.slice(last, index)) + maskUrl(match[0]);
     last = index + match[0].length;
   }
-  return filterOutput(out + maskDigits(raw.slice(last)));
+  return filterOutput(out + maskDigits(text.slice(last)));
 }

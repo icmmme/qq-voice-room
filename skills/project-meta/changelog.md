@@ -1,6 +1,8 @@
 # VoiceRoom 更新日志
 
 ## 2026-12-17
+- 脱敏规则统一到一处：`privacy.ts` 不再自带 PII 正则，其身份证、银行卡（Luhn 校验）、街道地址与手机号规则迁入 `redaction.ts`，`sanitizeForModel()` / `containsPii()` 改为委托 `desensitizeText()` / `looksPrivate()`。`privacy.ts` 只保留它独有的已知值保护（含 base64/hex/URL 编码变体）、system prompt 复述检测与注入意图识别。`desensitize.ts` 新增 `maskPrivateByKind()` 接线，结构化标识符按类别打标签（`[身份证]`/`[银行卡]`/`[地址]`），不再被当成普通数字串。
+- 修正数字串误判：裸 `digit_run` 无法区分手机号与 SVG 坐标列表（`138 0013 8000` 与 `120 80 160` 位数相近），新增专门的 `phone` 规则承接手机号，`digit_run` 只处理无分隔符的裸数字串；身份证/银行卡分隔符收紧为最多一个，避免逗号加空格的坐标被当成 18 位证件号。
 - 模型入口隐私边界改为只守本运行时的值：配置中的密钥、内部路径、群号与角色 QQ 号仍然 fail-closed 硬拒绝（`sanitizeKnownValues` + `redactOutbound`），而群友自己说出的手机号、QQ 号、微信号、邮箱不再让整轮对话被丢弃——陌生人的 PII 改由内容离开本运行时的出口（`sanitizeWebText`、`desensitize.ts`）遮蔽。此前 `permitsText` 把两类混为一谈，导致群友随口说一个号码就丢一整轮回答。
 - `progress-watch` 接入 `model.ts`：每轮模型调用改用双阈值无进展看门狗（首次输出 45s、输出间隔 20s）取代单纯的 90s 整体超时，停滞的 attempt 会被 abort 并走备用路线回退；工具执行期间计时器已 `stop()`，一次长工具调用不再误杀整轮。新增 `isProviderProgressChunk()` 适配 provider 原始 chunk（`{choices:[{delta}]}`）与 agent 层事件形状的差异。
 - 脱敏补齐为参考实现的三层结构：`redaction.ts`（规则层，新增 `ACCOUNT_HINT` 与 `cueAttachedAt` 供上层判断「账号线索是否紧贴数字」）、`output-filter.ts`（形状层：内部路径、`sk-/ghp-/xox-` 类凭证、bot token、邮箱，含 `example` 豁免）、`desensitize.ts`（输出格式层：链接优先切分且链接内数字保留、仅遮蔽 token/secret/phone/qq 等参数值；语义化标签 `[手机号]`/`QQ[QQ号]`/`[数字]`；版本号、端口、`第N号`、年份区间、点分日期白名单，但账号线索后的数字不豁免）。两层各自导出局限声明常量。**三模块均为独立新增，`PrivacyGuard` 尚未接入。**

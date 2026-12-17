@@ -91,7 +91,7 @@ test("no state leaks between calls", () => {
     assert.equal(maskPrivate(value, H), first, "maskPrivate is repeatable");
     assert.equal(looksPrivate(value), true, "looksPrivate is repeatable");
     assert.equal(hasDate(value), true, "hasDate is repeatable");
-    assert.deepEqual([...maskPrivateDetailed(value, H).kinds], ["labeled_id"], "kinds are repeatable");
+    assert.deepEqual([...maskPrivateDetailed(value, H).kinds], ["phone"], "kinds are repeatable");
   }
   // Interleaving different inputs must not shift a later result either.
   assert.equal(maskPrivate("2026-10-27", H), "2026-10-27");
@@ -105,4 +105,18 @@ test("the output is NFKC-normalized, so it is not byte-identical to the input", 
   assert.notEqual(masked, "全角ＡＢＣ 与 13800138000");
   // A caller that must keep the original text should gate on looksPrivate instead.
   assert.equal(looksPrivate("全角ＡＢＣ 与 13800138000"), true);
+});
+
+test("a space-separated coordinate list is not mistaken for one identifier", () => {
+  // An SVG path lists short numbers; a bare digit run cannot tell that from a phone
+  // number, so the shaped phone rule carries the phone case and the run stays out.
+  const svg = '<path d="M 10 20 L 120 80 L 160 120 L 200 140 L 240 160 L 280 180"/>';
+  assert.equal(maskPrivate(svg, H), svg, "coordinates stay readable");
+  assert.equal(looksPrivate(svg), false);
+  assert.deepEqual([...maskPrivateDetailed(svg, H).kinds], []);
+
+  // A real number split by spaces is still an identifier.
+  assert.equal(maskPrivate("138 0013 8000", H), H);
+  assert.deepEqual([...maskPrivateDetailed("138 0013 8000", H).kinds], ["phone"]);
+  assert.deepEqual([...maskPrivateDetailed("13800138000", H).kinds], ["phone"]);
 });

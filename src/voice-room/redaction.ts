@@ -20,6 +20,13 @@ export const REDACTION_HIDDEN = "[已隐藏]";
 
 /** Categories `maskPrivateDetailed` can report. */
 export type RedactionKind =
+  | "id_card"
+  | "bank_card"
+  | "street_address"
+  | "id_card"
+  | "bank_card"
+  | "street_address"
+  | "phone"
   | "wechat"
   | "wxid"
   | "email"
@@ -52,6 +59,10 @@ interface PrivateSpan extends TextSpan {
  * most specific one and `kinds` keeps a stable order.
  */
 const KIND_ORDER: readonly RedactionKind[] = Object.freeze([
+  "id_card",
+  "bank_card",
+  "street_address",
+  "phone",
   "wechat",
   "wxid",
   "email",
@@ -129,6 +140,56 @@ const ZH_DIGIT = /[零〇壹贰叁肆伍陆柒捌玖一幺二两三四五六七�
  */
 const EMAIL_PIECE = /[^\s@]+@[^\s@]+/g;
 const DIGIT_RUN = /[0-9零〇壹贰叁肆伍陆柒捌玖一幺二两三四五六七八九](?:[\s\-.。·・_‐-―−]*[0-9零〇壹贰叁肆伍陆柒捌玖一幺二两三四五六七八九])+/g;
+
+/*
+ * The three structured identifiers `src/privacy.ts` used to own. They moved
+ * here so every identifier shape is decided by one rule set: a second copy in
+ * privacy.ts meant a new category had to be added in two places, and the two
+ * copies could drift on what counts as a match.
+ */
+
+/**
+ * One optional separator between digits, never a run of them.
+ *
+ * `privacy.ts` allowed any number of separators, which made a comma-and-space
+ * coordinate list (`155,107 155,157 197,132` in an SVG) read as an 18 digit id
+ * card. Real identifiers are written with at most one separator per gap.
+ */
+const ID_SEP = "[\\s\\-_.:/|,·\\\\]?";
+const ID_CARD = new RegExp(`(?<!\\d)\\d(?:${ID_SEP}\\d){16}${ID_SEP}[\\dXx](?!\\d)`, 'g');
+const BANK_CARD = new RegExp(`(?<!\\d)[3-6](?:${ID_SEP}\\d){15,18}(?!\\d)`, 'g');
+/** An address keeps its own separator rule: a door number may be written with spaces. */
+const ADDRESS_SEP = "[\\s\\-_.:/|,·\\\\]*";
+const STREET_ADDRESS = new RegExp(`[\\u4e00-\\u9fff]{1,12}(?:路|街|道|巷|胡同|里弄|弄|小区|花园|公寓|大厦|大楼)${ADDRESS_SEP}[\\d０-９一二三四五六七八九十百千]{1,6}${ADDRESS_SEP}(?:号|弄|栋|幢|单元|室|楼|层)`, 'g');
+
+/**
+ * A mainland mobile number, however its digits are spaced out.
+ *
+ * The dedicated rule exists because a bare digit run cannot tell a phone number from
+ * an SVG coordinate list: `138 0013 8000` and `120 80 160` both hold eleven or five
+ * digits, and only the `1[3-9]` shape says which one is an identifier.
+ */
+const PHONE = new RegExp(`(?<!\\d)1${ID_SEP}[3-9](?:${ID_SEP}\\d){9}(?!\\d)`, 'g');
+
+/**
+ * A card number is only hidden when it passes Luhn, so an order number that
+ * happens to be 16 digits long stays readable.
+ */
+function passesLuhn(digits: string): boolean {
+  let sum = 0;
+  let alternate = false;
+  for (let index = digits.length - 1; index >= 0; index -= 1) {
+    let digit = digits.charCodeAt(index) - 48;
+    if (digit < 0 || digit > 9) return false;
+    if (alternate) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    alternate = !alternate;
+  }
+  return sum % 10 === 0;
+}
 
 /*
  * ---------------------------------------------------------------------------
@@ -250,6 +311,10 @@ function collectDigitRunSpans(text: string, dateSpans: readonly TextSpan[], clai
       const trimmed = trimToDigits(text, segment);
       if (trimmed === null) continue;
       if (overlapsAny(trimmed, claimed)) continue;
+      // A run that separators split into short pieces is a list of numbers ("120 80 160"
+      // in an SVG path), not one identifier. The shaped rules above already claimed the
+      // spellings that are; only an unbroken run is left for this catch-all.
+      if (/\s/.test(text.slice(trimmed.start, trimmed.end).replace(/[\-.。·・_‐-―−]/g, ""))) continue;
       if (countDigits(text.slice(trimmed.start, trimmed.end)) < MIN_PRIVATE_DIGITS) continue;
       spans.push({ ...trimmed, kind: "digit_run" });
     }
@@ -277,6 +342,17 @@ function collectPrivateSpans(text: string): PrivateSpan[] {
       claimed.push({ ...span, kind });
     }
   };
+  // The structured identifiers go first: a card number is also a long digit run,
+  // and reporting it as `bank_card` is what lets a caller label it correctly.
+  claim(ID_CARD, "id_card");
+  for (const span of collectSpans(BANK_CARD, text)) {
+    if (overlapsAny(span, claimed)) continue;
+    const digits = text.slice(span.start, span.end).replace(/\D/g, "");
+    if (digits.length < 16 || digits.length > 19 || !passesLuhn(digits)) continue;
+    claimed.push({ ...span, kind: "bank_card" });
+  }
+  claim(STREET_ADDRESS, "street_address");
+  claim(PHONE, "phone");
   claim(WECHAT, "wechat");
   claim(WXID, "wxid");
   claim(EMAIL_PIECE, "email");
@@ -331,6 +407,35 @@ export function maskPrivateDetailed(value: string, hidden: string): RedactionRes
   const text = normalizeForMatching(value);
   const spans = collectPrivateSpans(text);
   return { text: applySpans(text, spans, hidden), kinds: collectKinds(spans) };
+}
+
+/**
+ * Redacts only the listed categories, each with its own marker, and leaves every
+ * other identifier untouched.
+ *
+ * A caller that labels what it hides needs this: `maskPrivate` replaces every
+ * category with one marker, so an id card and a plain digit run would read the
+ * same. Categories not named in `labels` are skipped entirely, which is what
+ * lets an output layer hide the structured identifiers and still run its own
+ * digit rules over the rest.
+ */
+export function maskPrivateByKind(
+  value: string,
+  labels: Readonly<Partial<Record<RedactionKind, string>>>,
+  fallback = "",
+): string {
+  const text = normalizeForMatching(value);
+  const spans = collectPrivateSpans(text).filter(span => span.kind in labels);
+  if (spans.length === 0) return text;
+  const ordered = [...spans].sort((left, right) => left.start - right.start);
+  let output = "";
+  let cursor = 0;
+  for (const span of ordered) {
+    if (span.start < cursor) continue;
+    output += text.slice(cursor, span.start) + (labels[span.kind] ?? fallback);
+    cursor = span.end;
+  }
+  return output + text.slice(cursor);
 }
 
 /**
