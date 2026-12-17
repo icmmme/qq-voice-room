@@ -270,7 +270,7 @@ test("RoomMemoryDistiller incrementally updates and expires non-pinned facts whi
         live2dRow = firstRow;
         return JSON.stringify({
           memories: [
-            { scope: "member", speaker: "M1", content: "近况：专注桌面交互集成", tags: ["近况"], sources: secondRow ? [secondRow] : [] },
+            { scope: "member", speaker: "M1", category: "status", content: "专注桌面交互集成", tags: ["近况"], sources: secondRow ? [secondRow] : [] },
           ],
           updates: [
             { id: oldFact.entry.id, content: "正在开发基于 Live2D 与 VRM 的数字角色项目", tags: ["Live2D", "VRM"], sources: firstRow ? [firstRow] : [] },

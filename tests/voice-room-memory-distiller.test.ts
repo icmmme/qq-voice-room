@@ -78,7 +78,9 @@ test("buildMemoryDistillPrompt and parseDistilledMemories anonymize speakers and
   {
     "memories": [
       { "scope": "room", "content": "群里每周五晚九点准时组织代码走查", "tags": ["代码走查", "例行"] },
-      { "scope": "member", "speaker": "M1", "content": "主力技术栈为 Rust 与 Tokio", "tags": ["Rust"], "sources": [3] },
+      { "scope": "member", "speaker": "M1", "category": "level:rust", "content": "主力技术栈为 Rust 与 Tokio", "tags": ["Rust"], "sources": [3] },
+      { "scope": "member", "speaker": "M1", "content": "没有类别的条目应被丢弃", "sources": [3] },
+      { "scope": "member", "speaker": "M1", "category": "gossip", "content": "不属于任何固定类别的条目应被丢弃", "sources": [3] },
       { "scope": "member", "speaker": "M99", "content": "未知槽位应被丢弃的记忆条目" },
       { "scope": "room", "content": "太短" },
       { "scope": "room", "content": "包含 INTERNAL_FORBIDDEN_MARKER 的不合规条目" },
@@ -98,12 +100,13 @@ test("buildMemoryDistillPrompt and parseDistilledMemories anonymize speakers and
     senderKey: senderA,
     content: "主力技术栈为 Rust 与 Tokio",
     tags: ["Rust"],
+    category: "level:rust",
   });
 
   // The distiller checks citations against the batch it actually showed.
   const cited = parseDistilledMemoryOps(rawJson, built.slotToSenderKey, new Set(), undefined, 4, built.batchRowIds);
   assert.deepEqual(cited.memories.map(entry => entry.sources), [[3]]);
-  const fact = { scope: "member", speaker: "M1", content: "主力技术栈为 Rust 与 Tokio" };
+  const fact = { scope: "member", speaker: "M1", category: "level:rust", content: "主力技术栈为 Rust 与 Tokio" };
   for (const bad of [{ sources: [5] }, {}, { sources: ["3"] }, { sources: [] }]) {
     assert.equal(
       parseDistilledMemoryOps(JSON.stringify({ memories: [{ ...fact, ...bad }] }), built.slotToSenderKey, new Set(), undefined, 4, built.batchRowIds).memories.length,
@@ -189,7 +192,7 @@ test("RoomMemoryDistiller extracts L3/L4 entries, persists cursor, preserves pin
         return JSON.stringify({
           memories: [
             { scope: "room", content: "群里计划下个月统一迁移到 Node 24", tags: ["Node24"] },
-            { scope: "member", speaker: speakerSlot, content: "后端主力语言是 Go 和 PostgreSQL", tags: ["Go", "PostgreSQL"], sources },
+            { scope: "member", speaker: speakerSlot, category: "level:go", content: "后端主力语言是 Go 和 PostgreSQL", tags: ["Go", "PostgreSQL"], sources },
           ],
         });
       },
@@ -265,7 +268,7 @@ test("RoomMemoryDistiller extracts L3/L4 entries, persists cursor, preserves pin
         replayPrompt = userMsg;
         return JSON.stringify({
           memories: [
-            { scope: "member", speaker: "M1", content: "后端主力语言是 Go 和 PostgreSQL", sources: citedRowIds(userMsg) },
+            { scope: "member", speaker: "M1", category: "level:go", content: "后端主力语言是 Go 和 PostgreSQL", sources: citedRowIds(userMsg) },
           ],
         });
       },
@@ -311,7 +314,7 @@ test("VoiceRoom lifecycle idle activity triggers distillation and stops cleanly 
         const m = /(M\d+)：我平时主要写 TypeScript/.exec(userMsg);
         return JSON.stringify({
           memories: [
-            { scope: "member", speaker: m?.[1] ?? "M1", content: "主力开发语言是 TypeScript", sources: citedRowIds(userMsg) },
+            { scope: "member", speaker: m?.[1] ?? "M1", category: "level:typescript", content: "主力开发语言是 TypeScript", sources: citedRowIds(userMsg) },
           ],
         });
       },
@@ -389,7 +392,7 @@ test("the distiller stops at its daily call budget and gets a fresh one the next
     maxRunsPerDay: 2,
     generate: async () => {
       genCalls++;
-      return JSON.stringify({ memories: [{ scope: "member", speaker: "M1", content: `第 ${genCalls} 次提炼的后端偏好`, tags: ["Go"], sources: [1] }] });
+      return JSON.stringify({ memories: [{ scope: "member", speaker: "M1", category: "preference", content: `第 ${genCalls} 次提炼的后端偏好`, tags: ["Go"], sources: [1] }] });
     },
   });
 

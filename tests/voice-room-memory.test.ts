@@ -112,6 +112,57 @@ test("RoomMemoryStore CRUD, scoped isolation, pinning, and reload persistence", 
   }
 });
 
+test("RoomMemoryStore keeps a fact in one fixed class and renders that label", t => {
+  const dir = makeTempDir(t);
+  const clock = 1_700_000_000_000;
+  const store = new RoomMemoryStore(dir, { now: () => clock, defaultTtlMs: null });
+  const senderKey = "member-a1b2c3d4e5f60718";
+
+  // Only the fixed classes and a `level:<domain>` are accepted; nothing else is stored.
+  for (const accepted of ["learning", "goal", "preference", "status", "level:agent", "level:前端", " Level:Rust "]) {
+    const stored = store.remember({ scope: "member", senderKey, content: `事实 ${accepted}`, category: accepted, now: clock });
+    assert.equal(stored.ok, true, `accepted: ${accepted}`);
+  }
+  for (const refused of ["gossip", "level:", "level:way-too-long-domain-name", "level:agent:extra", 7 as unknown]) {
+    const stored = store.remember({ scope: "member", senderKey, content: "不该被存下的事实", category: refused as string, now: clock });
+    assert.equal(stored.ok, false, `refused: ${String(refused)}`);
+    assert.equal(stored.ok ? undefined : stored.reason, "invalid-input");
+  }
+
+  // The label leads the injected line, so the model reads the class before the fact.
+  const agent = store.remember({ scope: "member", senderKey, content: "熟练使用 agent 框架", category: "level:agent", now: clock });
+  const goal = store.remember({ scope: "member", senderKey, content: "准备找 agent 方向的工作", category: "goal", now: clock });
+  assert.equal(agent.ok && goal.ok, true);
+  if (!agent.ok || !goal.ok) throw new Error("expected ok");
+  const block = formatMemberProfileBlock([agent.entry, goal.entry]);
+  assert.ok(block.includes("- 水平（agent）：熟练使用 agent 框架"));
+  assert.ok(block.includes("- 目标：准备找 agent 方向的工作"));
+
+  // An entry written before categories existed renders without a label.
+  const legacy = store.remember({ scope: "member", senderKey, content: "没有类别的旧条目", now: clock });
+  if (!legacy.ok) throw new Error("expected ok");
+  assert.equal(legacy.entry.category, undefined);
+  assert.ok(formatMemberProfileBlock([legacy.entry]).includes("- 没有类别的旧条目（"));
+
+  // An update keeps the stored class unless it is given a new one.
+  assert.equal(store.updateById(agent.entry.id, { content: "熟练使用 agent 框架与评测", now: clock }).ok, true);
+  assert.equal(store.get(agent.entry.id)?.category, "level:agent");
+  assert.equal(store.updateById(agent.entry.id, { content: "熟练使用 agent 框架与评测", category: "status", now: clock }).ok, true);
+  assert.equal(store.get(agent.entry.id)?.category, "status");
+  assert.equal(store.updateById(agent.entry.id, { content: "熟练使用 agent 框架与评测", category: "gossip", now: clock }).ok, false);
+  assert.equal(store.get(agent.entry.id)?.category, "status");
+
+  // The class is part of what a later read restores, and a broken one drops the row.
+  const reloaded = new RoomMemoryStore(dir, { now: () => clock, defaultTtlMs: null });
+  assert.equal(reloaded.get(agent.entry.id)?.category, "status");
+  const raw = JSON.parse(readFileSync(store.filePath, "utf8")) as { entries: Array<Record<string, unknown>> };
+  const broken = raw.entries.find(entry => entry.category === "level:agent")!;
+  broken.category = "gossip";
+  writeFileSync(store.filePath, JSON.stringify(raw), "utf8");
+  const after = new RoomMemoryStore(dir, { now: () => clock, defaultTtlMs: null });
+  assert.equal(after.list().some(entry => entry.id === broken.id), false, "a row whose class cannot be read is dropped");
+});
+
 test("RoomMemoryStore sources are validated, merged on update, and survive a reload", t => {
   const dir = makeTempDir(t);
   const clock = 1_700_000_000_000;
