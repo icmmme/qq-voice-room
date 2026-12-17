@@ -101,6 +101,23 @@ const LABEL_SEP = CUE_SEP;
 const LABEL_WORD = `(?<![a-z])(?:手机号+码?|(?:手机|电话)(?!${LABEL_SEP}${YEAR_RANGE_NIAN})|微信号*|薇信|威信|群号|账号|帐号|uin|q[\u200b-\u200d\u2060\ufeff]+q|vx|v信|wx|wechat|weixin)`;
 const LABEL_ID = new RegExp(`${LABEL_WORD}${CUE_SEP}(?!\\d{1,2}(?:\\.\\d{1,3}){1,3}(?!\\d)(?![\\d\\-.·_/]\\d|\\s+\\d))\\d[\\d\\s\\-.·_/~至到—–]{3,}\\d[)）\\]】」]?`, 'gi');
 
+/**
+ * An account cue (QQ, 微信, 手机号, 群号, uin …): a version, port or date
+ * written right after one is a number, not a version.
+ *
+ * Deliberately not global. Callers probe it with `.test()`, and a module level
+ * `g` regex would hand the `lastIndex` of one probe to the next, so the same
+ * text could answer true and then false.
+ */
+export const ACCOUNT_HINT = new RegExp(`(?:${QQ_WORD}|${LABEL_WORD})`, 'i');
+
+/**
+ * The same cue followed by the separators people put before a number
+ * ("QQ：", "微信 ", "手机号="). Global on purpose, but it is only ever read
+ * through `matchAllFromStart`, which rewinds it before every scan.
+ */
+const CUE_THEN_SEP = new RegExp(`(?:${ACCOUNT_HINT.source})${LABEL_SEP}`, 'gi');
+
 const ZH_DIGITS: Readonly<Record<string, string>> = Object.freeze({
   零: '0', 〇: '0', 壹: '1', 贰: '2', 叁: '3', 肆: '4', 伍: '5', 陆: '6', 柒: '7', 捌: '8', 玖: '9',
   一: '1', 幺: '1', 二: '2', 两: '2', 三: '3', 四: '4', 五: '5', 六: '6', 七: '7', 八: '8', 九: '9',
@@ -368,4 +385,25 @@ export function replaceLabeledIds(value: string, replacement: string | ((match: 
   return typeof replacement === "string"
     ? text.replace(LABEL_ID, replacement)
     : text.replace(LABEL_ID, matched => replacement(matched));
+}
+
+/**
+ * True when an account cue ends right at `index` of `text`, with only
+ * separators ("QQ：", "微信 ", "手机号=") between it and the digits there.
+ *
+ * Callers need this to tell a bare number from an identifier: "端口 8080" is
+ * just a port, while in "QQ 端口 8080" the cue sits close enough that the same
+ * digits are the account itself. Without the check, a port, a version or a
+ * date that merely follows a cue word would be treated as a private number.
+ *
+ * Only the last 24 characters are scanned: a cue further away is not a label
+ * for whatever digits follow it.
+ */
+export function cueAttachedAt(text: string, index: number): boolean {
+  const from = Math.max(0, index - 24);
+  for (const match of matchAllFromStart(CUE_THEN_SEP, text.slice(from))) {
+    const span = toSpan(match);
+    if (span !== null && from + span.end === index) return true;
+  }
+  return false;
 }
