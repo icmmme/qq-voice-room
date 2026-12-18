@@ -72,6 +72,7 @@ test("selectPromptMemories preserves asker cold-start profile even when room fac
       scope: "member",
       senderKey: "u-asker",
       content: "正在开发视觉小说与 Live2D/VRM 相关项目",
+      category: "status",
       tags: ["Live2D", "VRM"],
       now: baseNow - 2 * 86_400_000,
     });
@@ -105,7 +106,8 @@ test("selectPromptMemories preserves asker cold-start profile even when room fac
       senderKey: "u-asker",
       now: baseNow,
     });
-    assert.equal(coldSelected.memberProfile.length, 2);
+    assert.equal(coldSelected.memberProfile.length, 1);
+    assert.ok(!coldSelected.memberProfile.some(entry => entry.category === "status"));
     assert.ok(coldSelected.memberProfile.every(e => e.senderKey === "u-asker"));
     // Room facts are owner-recorded consensus, so a cold-start turn still carries the newest
     // few; what must not happen is a room fact displacing the asker's own profile.
@@ -127,7 +129,7 @@ test("selectPromptMemories preserves asker cold-start profile even when room fac
       senderKey: "u-asker",
       now: baseNow,
     });
-    assert.equal(warmSelected.memberProfile.length, 2);
+    assert.equal(warmSelected.memberProfile.length, 1);
     assert.ok(warmSelected.roomContext.some(e => e.content.includes("Singleflight")));
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -171,8 +173,9 @@ test("prepareNaturalRoomPrompt places asker profile near current message, filter
           currentTime: "2026-12-15 12:00",
           targetId: 3,
           visibleHistory: [
-            { id: 1, speakerType: "bot", speakerId: "朝雾凛", medium: "text", ago: "3分钟前", text: "Live2D 本身没有官方 MCP。" },
-            { id: 2, speakerType: "bot", speakerId: "朝雾凛", medium: "audio", ago: "3分钟前", text: "Live2D自体に公式のMCPはないよ。" },
+            { id: 1, speakerType: "bot", speakerId: "朝雾凛", targetId: 42, medium: "text", ago: "3分钟前", text: "Live2D 本身没有官方 MCP。" },
+            { id: 2, speakerType: "bot", speakerId: "朝雾凛", targetId: 42, medium: "voice", ago: "3分钟前", text: "Live2D自体に公式のMCPはないよ。" },
+            { id: 4, speakerType: "bot", speakerId: "朝雾凛", targetId: 43, medium: "voice", text: "独立语音" },
             { id: 3, speakerType: "human", speakerId: "u-asker", ago: "刚刚", text: "@朝雾凛 看看skydive" },
           ],
         }),
@@ -206,6 +209,7 @@ test("prepareNaturalRoomPrompt places asker profile near current message, filter
 
     // Duplicate audio translation row filtered from 【近期群聊】 while keeping Chinese text row
     assert.ok(prepared.userMessage.includes("Live2D 本身没有官方 MCP。"));
+    assert.ok(prepared.userMessage.includes("独立语音"));
     assert.equal(prepared.userMessage.includes("Live2D自体に公式のMCPはないよ。"), false);
 
     // High-attention ordering: roomBlock < recent chat < member profile < current message

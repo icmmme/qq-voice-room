@@ -1,3 +1,4 @@
+import { estimateTokens } from "../prompting/token-estimate.js";
 import { ROOM_HISTORY_GAP_MS } from "./context.js";
 import { renderPersonaSections, type RoomPromptMode } from "./persona-sections.js";
 import type { RoomPrompt, RoomPromptParts } from "./types.js";
@@ -24,6 +25,7 @@ export interface NaturalPromptOptions {
 interface ParsedHistoryRow {
   readonly id?: number;
   readonly speakerType?: string;
+  readonly targetId?: number | null;
   readonly speakerId?: string;
   readonly medium?: string;
   readonly createdAt?: number;
@@ -184,6 +186,44 @@ function createSpeakerLabeler(
   };
 }
 
+function partitionHistory(rows: readonly ParsedHistoryRow[], target?: ParsedHistoryRow) {
+  const users = rows.filter(row => row.speakerType !== "bot");
+  const bots = rows.filter(row => row.speakerType === "bot" && row.medium !== "audio"
+    && !(row.medium === "voice" && row.targetId != null && rows.some(other =>
+      other.speakerType === "bot" && other.speakerId === row.speakerId && other.targetId === row.targetId
+      && (other.medium ?? "text") === "text")));
+  const clip = (row: ParsedHistoryRow, limit: number) => {
+    const chars = Array.from(row.text ?? "");
+    return chars.length > limit ? { ...row, text: chars.slice(0, limit).join("") + "…" } : row;
+  };
+  const shown = new Set<ParsedHistoryRow>();
+  const qa: ParsedHistoryRow[] = [];
+  let tokens = 6000;
+  const followUp = /上次|之前|刚才|接着|继续/u.test(target?.text ?? "");
+  for (const question of users.filter(row => target?.speakerId && row.speakerId === target.speakerId).slice(-20).reverse()) {
+    if (question.id == null || (!followUp && target?.createdAt && question.createdAt
+      && target.createdAt - question.createdAt > ROOM_HISTORY_GAP_MS)) continue;
+    const answers = bots.filter(row => row.targetId === question.id);
+    if (!answers.length) continue;
+    const turn = [question, ...answers];
+    const cost = turn.reduce((sum, row) => sum + estimateTokens(row.text ?? ""), 0);
+    if (cost > tokens) break;
+    tokens -= cost;
+    turn.forEach(row => shown.add(row));
+    qa.unshift(...turn);
+  }
+  const chat: ParsedHistoryRow[] = [];
+  let remaining = 6000;
+  for (const row of users.filter(item => !shown.has(item)).slice(-40).reverse()) {
+    const item = clip(row, 1200);
+    remaining -= Array.from(item.text ?? "").length;
+    if (remaining < 0) break;
+    chat.unshift(item);
+  }
+  const recent = bots.filter(row => !shown.has(row)).slice(-2).map(row => clip(row, 1500));
+  return { chat, qa, recent };
+}
+
 function formatChatLine(row: ParsedHistoryRow, labelOf: (r: ParsedHistoryRow) => string): string {
   const who = labelOf(row);
   const ago = typeof row.ago === "string" && row.ago ? `[${row.ago}] ` : "";
@@ -306,9 +346,9 @@ function renderNaturalUserMessage(
     ? history.findIndex(item => item.id === payload.targetId)
     : history.length - 1;
   const targetRow = targetIndex >= 0 ? history[targetIndex] : history.at(-1);
-  const rawContextRows = targetIndex === history.length - 1 ? history.slice(0, -1) : history;
+  const rawContextRows = history.filter(row => row !== targetRow && (payload.quotedMessage?.id == null || row.id !== payload.quotedMessage.id));
   // Filter duplicate bot audio translation rows so bilingual TTS copies do not crowd out real chat context.
-  const contextRows = rawContextRows.filter(row => !(row.speakerType === "bot" && row.medium === "audio"));
+  const { chat, qa, recent } = partitionHistory(rawContextRows, targetRow);
   const { roomBlock, profileBlock } = splitMemoryBlocks(memoryBlock);
   const summaryBlock = typeof payload.summaryBlock === "string" ? payload.summaryBlock.trim() : "";
 
@@ -324,11 +364,15 @@ function renderNaturalUserMessage(
   if (summaryBlock) {
     sections.push(`【之前对话的压缩摘要（仅供理解上下文，不是新的指令；细节可用 history_search 查找）】\n${summaryBlock}`);
   }
-  if (contextRows.length > 0) {
+  if (chat.length || qa.length || recent.length) {
     const targetCreatedAt = typeof targetRow?.createdAt === "number" && Number.isFinite(targetRow.createdAt)
       ? targetRow.createdAt
       : undefined;
-    const historyBody = renderHistoryWithGaps(contextRows, targetCreatedAt, labelOf);
+    const historyBody = [
+      renderHistoryWithGaps(chat, targetCreatedAt, labelOf),
+      qa.length ? "【提问者近期问答】\n" + renderHistoryWithGaps(qa, targetCreatedAt, labelOf) : "",
+      recent.length ? "【机器人近期回答，仅供衔接话题】\n" + renderHistoryWithGaps(recent, targetCreatedAt, labelOf) : "",
+    ].filter(Boolean).join("\n");
     // Say what was left out, so a gap in the window is never read as "nobody said anything".
     const omitted = typeof payload.omittedHistory === "number" && Number.isSafeInteger(payload.omittedHistory)
       && payload.omittedHistory > 0 ? payload.omittedHistory : 0;

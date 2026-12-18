@@ -130,7 +130,7 @@ const DISTILL_SYSTEM_PROMPT = `你是群友个人长期画像提炼器，只从�
 输出格式（仅返回合法 JSON，不要附带任何解释或 Markdown）：
 {"memories":[{"scope":"member","speaker":"M1","category":"preference","content":"主要用 Rust 和 Tokio 做后端代理","tags":["Rust"],"sources":[123]}],"updates":[{"id":"mem-xxxxxxxx","content":"更新后的一句话","tags":["标签"],"sources":[124]}],"expires":[]}
 每条 memories 都必须带 "category"，取值只能是上面五类之一；归不进任何一类的不要写。
-每条 memories 与 updates 都必须带 "sources"：只能填这次输入里行首 [#123] 这种标记中的数字（不带 #），每条至少 1 个、最多 8 个，写这条事实实际依据的那几行；没有依据的不要写。
+每条 memories 与 updates 都必须带 "sources"：只能填这次输入里行首 [#123] 这种标记中的数字（不带 #），每条至少 1 个、最多 8 个，写该成员本人提供事实依据的行，机器人和其他人的话仅供理解语境；没有依据的不要写。
 如果没有值得保留或更新的成员画像，返回：{"memories":[]}`;
 
 function normalizeLineText(text: string): string {
@@ -560,7 +560,15 @@ export class RoomMemoryDistiller {
     let expired = 0;
     let skipped = 0;
 
+    const authors = new Map(newMessages.filter(row => row.speakerType === "user").map(row => [row.id, row.speakerId]));
+    const belongsTo = (sources: readonly number[] | undefined, sender?: string) =>
+      Boolean(sender && sources?.length && sources.every(id => authors.get(id) === sender));
+
     for (const op of ops.updates) {
+      if (!belongsTo(op.sources, existingEntries.find(entry => entry.id === op.id)?.senderKey)) {
+        skipped += 1;
+        continue;
+      }
       const res = this.options.memoryStore.updateById(op.id, {
         content: op.content,
         ...(op.tags ? { tags: op.tags } : {}),
@@ -576,6 +584,10 @@ export class RoomMemoryDistiller {
     }
 
     for (const candidate of ops.memories) {
+      if (!belongsTo(candidate.sources, candidate.senderKey)) {
+        skipped += 1;
+        continue;
+      }
       const stored = this.options.memoryStore.remember({
         scope: candidate.scope,
         ...(candidate.senderKey ? { senderKey: candidate.senderKey } : {}),

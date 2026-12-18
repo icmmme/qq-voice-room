@@ -314,7 +314,8 @@ test("VoiceRoom lifecycle idle activity triggers distillation and stops cleanly 
         const m = /(M\d+)：我平时主要写 TypeScript/.exec(userMsg);
         return JSON.stringify({
           memories: [
-            { scope: "member", speaker: m?.[1] ?? "M1", category: "level:typescript", content: "主力开发语言是 TypeScript", sources: citedRowIds(userMsg) },
+            { scope: "member", speaker: "M1", category: "goal", content: "错误的跨成员引用", sources: citedRowIds(userMsg) },
+            { scope: "member", speaker: m?.[1] ?? "M1", category: "level:typescript", content: "主力开发语言是 TypeScript", sources: citedRowIds(userMsg).slice(0, 1) },
           ],
         });
       },
@@ -355,6 +356,7 @@ test("VoiceRoom lifecycle idle activity triggers distillation and stops cleanly 
     }
     assert.equal(distilledEvents.length, 1);
     assert.equal(distilledEvents[0]!.savedMember, 1);
+    assert.equal(distilledEvents[0]!.skipped, 1);
 
     // Subsequent @ turn from 20001 injects 20001's distilled profile; 20002 does not receive it
     assert.equal(room.receiveLifecycle(makeRoomInput("91004", "@小露 我适合用什么写 TypeScript CLI？", ["10002"], "20001"), QUEUE), "scheduled");

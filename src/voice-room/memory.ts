@@ -600,6 +600,8 @@ export function selectPromptMemories(options: SelectPromptMemoriesOptions): Sele
 
     if (entry.scope === "member") {
       if (!senderKey || entry.senderKey !== senderKey) continue;
+      if (!overlap && entry.category && entry.category !== "preference" && !entry.pinned
+        && !/上次|之前|还记得|我的(?:背景|目标|近况|水平)/u.test(options.queryText)) continue;
       memberCandidates.push({ entry, overlap });
     } else if (entry.scope === "room") {
       roomCandidates.push({ entry, overlap });
