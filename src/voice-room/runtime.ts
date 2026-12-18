@@ -40,6 +40,7 @@ import {
   parseMemoryCommand,
   RoomMemoryStore,
 } from "./memory.js";
+import { dreamControl, dreamStyle } from "./dream.js";
 import type { RoomMemoryDistiller } from "./memory-distiller.js";
 import type { RoomMemoryCompactor } from "./memory-compactor.js";
 import { parseOwnerControlIntent, type OwnerControlIntent } from "./control-intent.js";
@@ -515,6 +516,14 @@ export class VoiceRoom {
       || (text && !this.permits(text))) return "rejected";
     if (text.startsWith("/room")) {
       if (input.senderId !== this.config.ownerId) return "rejected";
+      const dream = /^\/room dream (\S+) (status|accept|reject|rollback|clear|correct .+)$/u.exec(text);
+      if (dream) {
+        const role = this.config.characters.find(item => item.id === dream[1] || item.name === dream[1]);
+        if (!role) return "rejected";
+        const feedback = dreamControl(this.store, role.id, dream[2]!, this.now(), value => this.permits(value));
+        this.setControlFeedback(this.store.eventKey(input), feedback);
+        return "control";
+      }
       const memoryCmd = parseMemoryCommand(text, { permitsText: candidate => this.permits(candidate) });
       if (memoryCmd) {
         if (!this.memoryStore) return "rejected";
@@ -1150,6 +1159,7 @@ export class VoiceRoom {
         permitsText: text => this.permits(text),
       })
       : { memberProfile: [], roomContext: [] };
+    let style = options.entertainmentMode ? "" : dreamStyle(this.store, character.id, value => this.permits(value));
     let selectedRoomMemories = [...selectedMemories.roomContext];
     let selectedMemberMemories = [...selectedMemories.memberProfile];
     /** The dynamic parts of one turn, kept apart so a renderer never parses the joined string. */
@@ -1168,6 +1178,7 @@ export class VoiceRoom {
       return Object.freeze({
         characterName: character.name,
         persona,
+        ...(style ? { dreamStyle: style } : {}),
         ...(rawProjectSummary && this.permits(rawProjectSummary) ? { projectSummary: rawProjectSummary } : {}),
         ...(memoryCombined ? { memoryBlock: memoryCombined } : {}),
         ...(imageInstruction ? { imageNotice: imageInstruction.replace(/^\n图片说明：/, "").trim() } : {}),
@@ -1178,6 +1189,7 @@ export class VoiceRoom {
     const joinSystemPrompt = (parts: RoomPromptParts): string => [
       `当前角色：${parts.characterName}`,
       `## 角色人设\n${parts.persona ?? ""}`,
+      ...(parts.dreamStyle ? [parts.dreamStyle] : []),
       ...(parts.projectSummary ? [`## 运行态概览\n${parts.projectSummary}`] : []),
       ...(parts.memoryBlock ? [`## 长期记忆（跨天事实与偏好）\n${parts.memoryBlock}`] : []),
       ...(parts.isAmbient ? ["这是主动参与的候选回复。"] : []),
@@ -1201,6 +1213,11 @@ export class VoiceRoom {
     const history = Array.isArray(payload.visibleHistory)
       ? [...(payload.visibleHistory as Array<{ id?: unknown }>)] : [];
     let content = JSON.stringify(payload);
+    if (style && maxInputTokens > 0 && estimateTokens(systemPrompt + "\n" + content) > maxInputTokens) {
+      style = "";
+      promptParts = buildPromptParts(selectedRoomMemories, selectedMemberMemories);
+      systemPrompt = joinSystemPrompt(promptParts);
+    }
     // The summary goes before any window row: a shorter window still reads correctly, while a
     // dropped summary loses the whole earlier conversation and the omission note below only
     // says how many rows were left out.

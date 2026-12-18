@@ -216,6 +216,7 @@ export interface RoomPromptParts {
   readonly persona?: string;
   readonly projectSummary?: string;
   readonly memoryBlock?: string;
+  readonly dreamStyle?: string;
   readonly imageNotice?: string;
   readonly isAmbient: boolean;
 }

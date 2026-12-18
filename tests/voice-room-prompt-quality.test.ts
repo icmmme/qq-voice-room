@@ -41,6 +41,27 @@ test("semanticChunks preserves URLs, Markdown links, emoji surrogate pairs, and 
   }
 });
 
+test("a new OMP question after a quiet night keeps only two extra answers, with explicit recall available", () => {
+  const history = Array.from({ length: 20 }, (_, index) => ({
+    id: index + 1, speakerType: index % 2 ? "bot" : "user", speakerId: index % 2 ? "rin" : "asker",
+    createdAt: 1000000 + index, targetId: index % 2 ? index : null,
+    text: index % 2 ? "旧答" + "甲".repeat(1000) : "上一个问题",
+  }));
+  const render = (text: string, entertainmentMode = false) => prepareNaturalRoomPrompt({
+    characterId: "rin", accountKey: "test", voiceKey: "voice", personaHash: "hash", targetId: 21,
+    systemPrompt: "", tools: [], parts: { characterName: "凛", isAmbient: false, dreamStyle: "审核过的节奏示例" },
+    messages: [{ role: "user", content: JSON.stringify({ targetId: 21, visibleHistory: [
+      ...history, { id: 21, speakerType: "user", speakerId: "asker", createdAt: 80200000, text },
+    ] }) }],
+  }, { deep: true, maxSegments: 5, maxChars: 1200, hasSearchTools: true, hasFetchTool: true, entertainmentMode });
+  const current = render("omp 是什么");
+  assert.equal(current.userMessage.match(/旧答/g)?.length, 2);
+  assert.ok(current.userMessage.endsWith("omp 是什么"));
+  assert.match(current.systemPrompt, /审核过的节奏示例/);
+  assert.doesNotMatch(render("omp 是什么", true).systemPrompt, /审核过的节奏示例/);
+  assert.match(render("继续上次的讨论").userMessage, /提问者近期问答/);
+});
+
 test("prepareNaturalRoomPrompt stabilizes systemPrompt for caching and renders natural Chinese userMessage", () => {
   const makePrompt = (memory: string, historyText: string, imageLine: string): RoomPrompt => ({
     characterId: "luna",

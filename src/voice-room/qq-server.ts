@@ -15,6 +15,7 @@ import type { RoomWebToolkit } from "./web.js";
 import type { RoomImageFetcher } from "./image.js";
 import { shouldDeliverAsForwardCard } from "./delivery-policy.js";
 import { userNotice } from "./user-notice.js";
+import { dreamNight } from "./dream.js";
 import { formatMemorySummary, parseMemoryCommand, RoomMemoryStore } from "./memory.js";
 import { roomHistoryWindowRows } from "./context.js";
 import {
@@ -843,6 +844,15 @@ export async function startRoomQq(settings: RoomQqSettings,
       }
     }
   };
+  const dreamAbort = new AbortController();
+  const generateDream = deps.compactMemory;
+  const dreamTimer = workerSelected && generateDream ? setInterval(() => {
+    const now = deps.now?.() ?? Date.now();
+    for (const character of config.characters) {
+      void dreamNight(room.store, character.id, room.store.actor(config.ownerId), now,
+        generateDream, deps.permitsText, dreamAbort.signal).catch(() => notice("error", "room-dream-failed"));
+    }
+  }, 60000).unref() : undefined;
   const poll = setInterval(() => {
     publishWorkerStatus();
   }, 500);
@@ -861,6 +871,8 @@ export async function startRoomQq(settings: RoomQqSettings,
     control: (action: RoomControlAction, input: RoomInput, mode?: RoomParticipationMode) => room.handleControl(action, input, mode),
     close(): Promise<void> {
       return closePromise ??= (async () => {
+        dreamAbort.abort();
+        clearInterval(dreamTimer);
         closing = true; digestScheduler?.stop(); clearInterval(poll); clearInterval(heartbeat);
         if (livenessTimer) clearInterval(livenessTimer);
         clearTimerMap(disconnectTimers); clearTimerMap(offlineAlertTimers); clearTimerMap(pendingFailoverTimers);

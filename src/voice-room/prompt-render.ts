@@ -149,6 +149,7 @@ function buildUnifiedSystemPrompt(
     }),
   ];
 
+  if (!entertainmentMode && sections.dreamStyle) parts.push(sections.dreamStyle);
   if (entertainmentMode && sections.persona) {
     parts.push(sections.persona);
   }
