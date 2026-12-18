@@ -1631,10 +1631,16 @@ export class VoiceRoom {
         }
         return;
       }
+      const deliveryMode = request.deliveryMode === "both"
+        && segments.every(text => [...text].length <= this.config.limits.maxTextChars) ? "both" : "text";
       if (this.store.completeLifecycleTurn(turn.turnId,
-        segments.map(text => ({ text })), request.deliveryMode, ownerToken, this.now(),
+        segments.map(text => ({ text })), deliveryMode, ownerToken, this.now(),
         text => this.permits(text))) {
-        this.retainLifecycleTranslationPrompt(turn.turnId, request, character, segments.length, prompt);
+        if (deliveryMode === "both") {
+          this.retainLifecycleTranslationPrompt(turn.turnId, request, character, segments.length, prompt);
+        } else {
+          this.releaseLifecycleTranslationPrompt(turn.turnId);
+        }
       }
     } catch (error) {
       if (!signal.aborted && this.lifecycleRevisionLive(revision, character.accountKey)) {

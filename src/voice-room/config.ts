@@ -1,9 +1,10 @@
 import type { CharacterLanguage, RoomConfig, RoomLimits, ResponseBudgets } from "./types.js";
 import { defaultCharacterLanguage } from "./language.js";
+import { FORWARD_CARD_CHAR_THRESHOLD } from "./delivery-policy.js";
 import type { RoomContextWindowSource } from "../prompting/context-budget.js";
 
 export const ROOM_LIMITS: Readonly<RoomLimits> = Object.freeze({
-  maxTextChars: 200, maxHistory: 80, historyPageRows: 200, contextTokens: 32768, outputTokens: 4096,
+  maxTextChars: FORWARD_CARD_CHAR_THRESHOLD, maxHistory: 80, historyPageRows: 200, contextTokens: 32768, outputTokens: 4096,
   turnsPerMinute: 12, modelAttemptsPerHour: null, ttsAttemptsPerHour: null,
   requestTimeoutMs: 60000, replyDeadlineMs: 180000, ambientMessages: 3, ambientPeople: 2,
   ambientQuietMs: 2000, ambientCooldownMs: 30000,

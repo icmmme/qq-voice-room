@@ -6714,6 +6714,62 @@ test("parseDeepLifecycleAnswer repairs raw newlines, trailing commas, and unesca
   );
 });
 
+test("direct replies preserve full text across the voice and forward-card boundaries", async t => {
+  for (const deliveryMode of ["both", "text"] as const) {
+    let reply = "";
+    let receipt = 710000;
+    const harness = await lifecycleHarness(t, {
+      config: roomConfig({ deliveryMode }),
+      model: { generate: async () => ({ kind: "reply", segments: [reply] }) },
+      dispatch: async request => {
+        const messageId = String(++receipt);
+        request.beforeSend();
+        await request.observe({ kind: "ack", messageId });
+        if (request.medium === "audio") request.physicalSettled();
+        request.released();
+        return messageId;
+      },
+    });
+    for (const size of [200, 201, 230, 280, 281]) {
+      reply = "字".repeat(size - 1) + "😀";
+      const start = harness.dispatches.length;
+      assert.equal(harness.receive(String(90000 + size), "请解释一下", ["10002"]), "scheduled");
+      await harness.room.whenIdle();
+      const sent = harness.dispatches.slice(start);
+      assert.equal(harness.room.store.lifecycleRequests().at(-1)?.status, "completed", deliveryMode + " " + size);
+      assert.deepEqual(sent.map(item => item.medium), deliveryMode === "both" && size <= 280 ? ["text", "audio"] : ["text"],
+        deliveryMode + " " + size);
+      assert.equal(sent[0]?.text, reply);
+    }
+  }
+});
+
+test("a stricter voice limit falls back to text for one reply without changing the room mode", async t => {
+  const reply = "字".repeat(230);
+  const harness = await lifecycleHarness(t, {
+    config: roomConfig({ deliveryMode: "both", limits: { maxTextChars: 200 } }),
+    model: { generate: async () => ({ kind: "reply", segments: [reply] }) },
+  });
+  assert.equal(harness.receive("90230", "请解释一下", ["10002"]), "scheduled");
+  await harness.room.whenIdle();
+  assert.deepEqual(harness.dispatches.map(item => item.medium), ["text"]);
+  assert.equal(harness.dispatches[0]?.text, reply);
+  assert.equal(harness.synthesisCalls, 0);
+  assert.equal(harness.room.store.deliveryMode(), "both");
+});
+
+test("voice preparation failure cannot take back a 230-character text reply", async t => {
+  const reply = "字".repeat(230);
+  const harness = await lifecycleHarness(t, {
+    config: roomConfig({ deliveryMode: "both" }),
+    model: { generate: async () => ({ kind: "reply", segments: [reply] }) },
+    synthesize: async () => { throw new Error("voice_unavailable"); },
+  });
+  assert.equal(harness.receive("91230", "请解释一下", ["10002"]), "scheduled");
+  await harness.room.whenIdle();
+  assert.deepEqual(harness.dispatches.map(item => [item.medium, item.text]), [["text", reply]]);
+});
+
 test("Stage 2 delivery policy: short <=280 char web-link banter stays chat bubble + TTS while >=3 segments or >280 chars uses forward card", async () => {
   const { startRoomQq } = await import("../src/voice-room/qq-server.js");
   const { createRoomWebToolkit } = await import("../src/voice-room/web.js");
