@@ -33,6 +33,7 @@ export const ROOM_LIFECYCLE_DEEP_MAX_TOKENS = 6144;
 export const ROOM_LIFECYCLE_PROTOCOL_RESERVE_TOKENS = 256;
 export const ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS = 12;
 export const ROOM_TOOL_RESERVE_MS = 20_000;
+const WEB_REPLY_FOCUS = "【群聊回复】按原问需要交付的内容作答，资料足够就停搜。核实关键条件和例外，不确定就说明；不能为了简短把有条件的结论说成一律如此。普通短问用 2～3 句、约 100 字直接答完：一句讲清它是什么或你的首选，一句讲具体用途或选择理由。不要另起一段补背景。用户要大白话时用日常场景替代接口名。明确要详细、复杂分析、分步操作或多问时不限篇幅，讲透关键机制和取舍，答全各问，最后给出判断或下一步。以用户明确要求为准。";
 /**
  * Tool calls one turn may run, counted per call rather than per round: a round that asks
  * for three lookups spends three. The 20s reserve above is what stops a long turn; this
@@ -1258,6 +1259,8 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
         for (;;) {
           signal.throwIfAborted();
           const usedTokens = estimateTranscriptTokens(currentSystemPrompt, currentMessages);
+          const focusAfterSearch = usedWebTools && !entertainmentMode && !prepared.isAmbient
+            && usedTokens + estimateTokens(WEB_REPLY_FOCUS) <= inputBudget;
           if (usedTokens > inputBudget) throw new RoomModelError("context-budget");
           const canVisionFallback = round === 0 && visionEnabled && !visionFallbackAttempted;
           const canProviderFallback = Boolean(fallbackModel) && !providerFallbackAttempted
@@ -1299,7 +1302,9 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
             result = await runtime.complete(currentModel, {
               systemPrompt: currentSystemPrompt,
               tools: allowToolsThisRound ? tools : [],
-              messages: currentMessages,
+              messages: focusAfterSearch
+                ? [...currentMessages, { role: "user", content: WEB_REPLY_FOCUS, timestamp: Date.now() }]
+                : currentMessages,
             }, {
               signal: attemptSignal,
               timeoutMs: ROOM_MODEL_ROUND_TIMEOUT_MS,

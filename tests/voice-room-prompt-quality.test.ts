@@ -334,6 +334,10 @@ test("roomLifecycleGenerator sends natural prompt without json_object, applies 2
   ];
   const ans3 = await compactGenerate(prompt, new AbortController().signal, 1200, { deep: true, web: compactWeb, deadlineMs: 90_000 });
   assert.deepEqual(ans3, { kind: "reply", segments: ["已经读完两篇原文，总结如下。"] });
+  const focusCount = (request: RecordedRequest) => request.messages.filter(message =>
+    message.role === "user" && String(message.content).startsWith("【群聊回复】")).length;
+  assert.deepEqual(requests.map(focusCount), [0, 1, 0], "a full context keeps its evidence ahead of the optional hint");
+  assert.ok(String(requests[1]!.messages.at(-1)?.content).includes("不限篇幅"));
   const toolMsgs = requests[2]!.messages.filter(m => m.role === "tool");
   assert.equal(toolMsgs.length, 2, "expected both tool messages on round 2");
   const compactedObj = JSON.parse(String(toolMsgs[0]!.content)) as { compacted?: boolean; content?: string };
@@ -341,6 +345,22 @@ test("roomLifecycleGenerator sends natural prompt without json_object, applies 2
   assert.ok((compactedObj.content?.length ?? 0) >= 400, `expected >= 400 chars retained, got ${compactedObj.content?.length}`);
   const newestObj = JSON.parse(String(toolMsgs[1]!.content)) as { compacted?: boolean; content?: string };
   assert.notEqual(newestObj.compacted, true, "expected newest tool result to stay intact on first pass");
+  requests.length = 0;
+  queue = [
+    { kind: "tool-calls", calls: [{ id: "entertainment", name: "web_search", arguments: JSON.stringify({ query: "示例项目" }) }] },
+    { kind: "text", text: "看过了。" },
+  ];
+  await generate(prompt, new AbortController().signal, 1200, { entertainmentMode: true, web, deadlineMs: 90000 });
+  assert.deepEqual(requests.map(focusCount), [0, 0]);
+  requests.length = 0;
+  queue = [
+    { kind: "tool-calls", calls: [{ id: "query", name: "web_search", arguments: JSON.stringify({ query: "项目资料" }) }] },
+    { kind: "tool-calls", calls: [{ id: "read", name: "web_fetch", arguments: JSON.stringify({ url: "https://example.com/a" }) }] },
+    { kind: "text", text: "查完了。" },
+  ];
+  await generate(prompt, new AbortController().signal, 1200, { deep: true, web, deadlineMs: 90000 });
+  assert.deepEqual(requests.map(focusCount), [0, 1, 1], "a reminder belongs only to the current request");
+  assert.ok(String(requests[2]!.messages.at(-1)?.content).startsWith("【群聊回复】"));
 });
 
 test("L1 time-gap markers annotate quiet pauses without breaking systemPrompt prefix cache", () => {
@@ -626,6 +646,7 @@ test("roomLifecycleGenerator executes history_search tool calls with dedup, comp
   const dupToolMsg = requests[2]!.messages.filter(m => m.role === "tool")[1]!;
   assert.equal((JSON.parse(String(dupToolMsg.content)) as { duplicate?: boolean }).duplicate, true);
 
+  assert.ok(requests.every(request => !JSON.stringify(request.messages).includes("【群聊回复】")));
   const finalToolMsgs = requests[3]!.messages.filter(m => m.role === "tool");
   const firstCompacted = JSON.parse(String(finalToolMsgs[0]!.content)) as { compacted?: boolean; hits?: unknown[] };
   assert.equal(firstCompacted.compacted, true, "older history_search toolResult must compact cleanly under tight budget");
