@@ -89,10 +89,21 @@ test("the rules block keeps its heading and its numbering", () => {
   const prompt = renderPersonaSections({ ...BASE, offeredTools: [...ALL] });
   assert.ok(prompt.includes("硬规则（违反即事故）："));
   for (const rule of ["1. 回答必须基于", "1b. 主动搜索是第一直觉", "1c. 看图是主动能力",
-    "2. 隐私与自身架构唯一真相源", "4. 像群里懂技术也懂产品的熟人同侪", "5. 绝对不用 Markdown",
+    "2. 隐私与自身架构唯一真相源", "3. 不替维护者", "4. 像群里懂技术也懂产品的熟人同侪", "5. 绝对不用 Markdown", "6. 不主动推广",
     "7. 边界与信任", "7c. 指代消歧与画像使用"]) {
     assert.ok(prompt.includes(rule), `missing rule: ${rule}`);
   }
+});
+
+test("readability and evidence selection survive the actual tool gates", () => {
+  const main = renderPersonaSections({ ...BASE, offeredTools: ALL });
+  for (const cue of ["适用条件", "证据足以回答就停", "陌生术语", "选择标准", "短答不重复总结", "不扩大本轮问题的范围"]) {
+    assert.ok(main.includes(cue), cue);
+  }
+  const offline = renderPersonaSections(BASE);
+  assert.match(offline, /适用条件/);
+  assert.doesNotMatch(offline, /web_search|web_fetch|project_info/);
+  assert.doesNotMatch(renderPersonaSections({ ...BASE, mode: "fun" }), /陌生术语/);
 });
 
 test("the character name is substituted everywhere it is templated", () => {
