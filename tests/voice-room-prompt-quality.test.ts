@@ -59,6 +59,10 @@ test("a new OMP question after a quiet night keeps only two extra answers, with 
   assert.equal(current.historyMetrics.botChars, 2004);
   assert.equal(current.historyMetrics.extraReplies, 2);
   assert.ok(current.userMessage.endsWith("omp 是什么"));
+  for (const question of ["什么是缓存？", "帮我写一封邮件", "详细比较两个方案", "分析一下报错并给出排查步骤"]) {
+    assert.equal(render(question).systemPrompt, current.systemPrompt);
+    assert.ok(render(question).userMessage.endsWith(question));
+  }
   assert.match(current.systemPrompt, /审核过的节奏示例/);
   assert.doesNotMatch(render("omp 是什么", true).systemPrompt, /审核过的节奏示例/);
   assert.match(render("继续上次的讨论").userMessage, /提问者近期问答/);
