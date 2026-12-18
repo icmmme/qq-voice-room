@@ -68,6 +68,23 @@ test("a turn with local tools but no web tool is told it cannot search", () => {
   assert.ok(!withWeb.includes(NO_WEB_TOOLS_LINE), "the warning is pointless when a web tool exists");
 });
 
+test("every tool mentioned by a prompt is offered on that turn", () => {
+  for (let mask = 0; mask < 16; mask++) {
+    for (const mode of ["main", "fun"] as const) {
+      for (const isAmbient of [true, false]) {
+        const offeredTools = ALL.filter((_, index) => mask & (1 << index));
+        const input = { ...BASE, mode, isAmbient, offeredTools };
+        const text = renderPersonaSections(input);
+        for (const tool of ALL) {
+          const expected = !isAmbient && offeredTools.includes(tool);
+          assert.equal(text.includes(tool), expected, tool + " " + mask);
+          assert.equal(renderedSectionIds(input).includes("tools." + tool), expected);
+        }
+      }
+    }
+  }
+});
+
 test("the rules block keeps its heading and its numbering", () => {
   const prompt = renderPersonaSections({ ...BASE, offeredTools: [...ALL] });
   assert.ok(prompt.includes("硬规则（违反即事故）："));

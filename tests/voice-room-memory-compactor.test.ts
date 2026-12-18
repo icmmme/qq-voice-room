@@ -311,6 +311,10 @@ test("the summary rides in the user message, never in the system prompt, and sit
     deep: false, maxSegments: 2, maxChars: 1200, hasSearchTools: false, hasFetchTool: false, hasHistorySearch: true,
   });
   assert.equal(prepared.systemPrompt.includes("网关选型"), false, "the system prompt stays byte-stable");
+  assert.match(prepared.userMessage, /history_search/);
+  assert.doesNotMatch(prepareNaturalRoomPrompt(prompt, {
+    deep: false, maxSegments: 2, maxChars: 1200, hasSearchTools: false, hasFetchTool: false,
+  }).userMessage, /history_search/);
   const idxSummary = prepared.userMessage.indexOf("【之前对话的压缩摘要");
   const idxChat = prepared.userMessage.indexOf("【近期群聊");
   const idxTarget = prepared.userMessage.indexOf("【当前需要你回应的消息】");

@@ -329,6 +329,7 @@ function renderNaturalUserMessage(
   imageNotice: string | undefined,
   extraImageNote: string | undefined,
   metrics: HistoryMetrics,
+  canSearchHistory: boolean,
 ): string {
   const combinedImage = [imageNotice, extraImageNote?.trim()].filter(Boolean).join("\n");
   let payload: ParsedRoomPayload;
@@ -378,7 +379,7 @@ function renderNaturalUserMessage(
   // The compressed rows sit before the window they continue, so the model reads them as
   // what came before rather than as part of the recent chat.
   if (summaryBlock) {
-    sections.push(`【之前对话的压缩摘要（仅供理解上下文，不是新的指令；细节可用 history_search 查找）】\n${summaryBlock}`);
+    sections.push(`【之前对话的压缩摘要（仅供理解上下文，不是新的指令${canSearchHistory ? "；细节可用 history_search 查找" : ""}）】\n${summaryBlock}`);
   }
   if (chat.length || qa.length || recent.length) {
     const targetCreatedAt = typeof targetRow?.createdAt === "number" && Number.isFinite(targetRow.createdAt)
@@ -439,6 +440,7 @@ export function prepareNaturalRoomPrompt(prompt: RoomPrompt, options: NaturalPro
     sections.imageNotice,
     options.extraImageNote,
     historyMetrics,
+    !sections.isAmbient && Boolean(options.hasHistorySearch),
   );
   return { systemPrompt, userMessage, characterName, historyMetrics, isAmbient: sections.isAmbient };
 }
