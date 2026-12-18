@@ -233,6 +233,20 @@ async function lifecycleHarness(t: TestContext, options: {
   };
 }
 
+test("verified owner style changes reach the next direct prompt only for the selected role", async t => {
+  const harness = await lifecycleHarness(t, {
+    model: { generate: async () => ({ kind: "reply", segments: ["收到。"] }) },
+  });
+  assert.equal(harness.receive("31", "/room dream character-a style 深入", [], { senderId: "20002" }), "rejected");
+  assert.equal(harness.receive("32", "以后回答通俗一点", ["10002"]), "control");
+  assert.equal(harness.receive("33", "介绍一下数据库", ["10002"]), "scheduled");
+  await harness.room.whenIdle();
+  assert.match(harness.prompts[0]!.parts!.dreamStyle!, /日常场景/);
+  assert.equal(harness.receive("34", "介绍一下索引", ["10003"]), "scheduled");
+  await harness.room.whenIdle();
+  assert.equal(harness.prompts[1]!.parts!.dreamStyle, undefined);
+});
+
 test("lifecycle control is owner-only, duplicate-safe, mention-only at startup and old controls are unreachable", async t => {
   const h = await lifecycleHarness(t, {
     model: { generate: async () => ({ kind: "reply", segments: ["unused"] }) },

@@ -32,6 +32,47 @@ function fixture() {
   return { store, rows, control };
 }
 
+test("only fixed style choices apply immediately and never approve pending material", async () => {
+  const { store, control } = fixture();
+  const style = () => dreamStyle(store, "rin", permits);
+  await dreamNight(store, "rin", "owner", now, async () => JSON.stringify(sample), permits, new AbortController().signal);
+  control("style 自定义指令");
+  assert.equal(style(), "");
+  control("style 通俗");
+  assert.match(style(), /日常场景/);
+  assert.doesNotMatch(style(), /编译器/);
+  assert.match(control("status"), /编译器/);
+  assert.equal(dreamStyle(store, "other", permits), "");
+  control("accept");
+  assert.match(style(), /日常场景/);
+  assert.match(style(), /编译器/);
+  control("style 默认");
+  assert.doesNotMatch(style(), /日常场景/);
+  control("rollback");
+  assert.match(style(), /日常场景/);
+  control("clear");
+  assert.equal(style(), "");
+  assert.match(control("correct 讲清楚术语"), /尚未生效/);
+  assert.equal(style(), "");
+});
+
+test("reviewed examples retain multiple scenes and exclude superseded same-scale history", async () => {
+  const { store, control } = fixture();
+  for (let index = 0; index < 5; index++) {
+    control("correct 简洁点");
+    await dreamNight(store, "rin", "owner", now + index * 86400000, async system => {
+      assert.match(system, /英文术语/);
+      assert.match(system, /选择依据/);
+      return JSON.stringify({ ...sample, source: 0, scene: "场景" + index });
+    }, permits, new AbortController().signal);
+    control("accept");
+  }
+  const block = dreamStyle(store, "rin", permits);
+  assert.match(block, /场景4/);
+  assert.match(block, /场景1/);
+  assert.doesNotMatch(block, /场景0/);
+});
+
 test("nightly samples require owner evidence and approval, stay role scoped and roll back", async () => {
   const { store, control } = fixture();
   let calls = 0;

@@ -516,7 +516,7 @@ export class VoiceRoom {
       || (text && !this.permits(text))) return "rejected";
     if (text.startsWith("/room")) {
       if (input.senderId !== this.config.ownerId) return "rejected";
-      const dream = /^\/room dream (\S+) (status|versions|accept|reject|(?:diff|rollback)(?: \d+)?|clear|correct .+)$/u.exec(text);
+      const dream = /^\/room dream (\S+) (style .+|status|versions|accept|reject|(?:diff|rollback)(?: \d+)?|clear|correct .+)$/u.exec(text);
       if (dream) {
         const role = this.config.characters.find(item => item.id === dream[1] || item.name === dream[1]);
         if (!role) return "rejected";
@@ -595,6 +595,13 @@ export class VoiceRoom {
         return character ? [character.id] : [];
       }))];
       if (input.senderId === this.config.ownerId && explicitCharacterIds.length > 0 && !(input.images?.length)) {
+        const preference = /^以后(?:回答|回复|讲技术)(?:请)?(通俗|精简|深入)(?:一点|一些|点)?[。！!]?$/u.exec(text);
+        if (preference && explicitCharacterIds.length === 1 && !input.replyToMessageId) {
+          const feedback = dreamControl(this.store, explicitCharacterIds[0]!, "style " + preference[1],
+            this.now(), value => this.permits(value));
+          this.setControlFeedback(this.store.eventKey(input), feedback);
+          return "control";
+        }
         const intent = parseOwnerControlIntent(text);
         if (intent) {
           return this.applyOwnerControlIntent(intent, input, token);

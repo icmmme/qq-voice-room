@@ -634,7 +634,7 @@ export async function startRoomQq(settings: RoomQqSettings,
           return;
         }
         const controlFeedback = room.consumeControlFeedback(input);
-        if (trimmed.startsWith("/room dream ")) {
+        if (trimmed.startsWith("/room dream ") || (input.senderId === config.ownerId && /^以后(?:回答|回复|讲技术)/u.test(trimmed))) {
           if (controlFeedback && input.senderId === config.ownerId && deps.permitsText(controlFeedback)) {
             const peer = peers.get(accountKey);
             if (peer?.open) {
