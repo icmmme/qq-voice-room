@@ -9,7 +9,8 @@ export type WorkerPromptBudgetDiagnostic = WorkerContextBudgetDiagnostic;
 
 export const ROOM_HISTORY_GAP_MS = 45 * 60 * 1000;
 export const ROOM_HISTORY_ZOMBIE_GAP_MS = 7 * 24 * 60 * 60 * 1000;
-export const ROOM_HISTORY_MAX_ROWS = 25;
+export const ROOM_HISTORY_MAX_ROWS = 80;
+export const recallsHistory = (text: string) => /上次|之前|刚才|接着|继续|昨天|昨晚|前天|上回/u.test(text);
 /**
  * Tokens held back from the history input budget because the omission count is only known
  * after selection finishes: the final payload carries `omittedHistory`, so without this
@@ -315,8 +316,8 @@ function roomSystemPrompt(character: RoomCharacter, persona: string): string {
 function roomPayload(character: RoomCharacter, target: RoomMessage, selected: readonly RoomMessage[],
   limits: Readonly<RoomLimits>, options: RoomPromptOptions = {}, omittedHistory?: number): string {
   const nowMs = options.now ?? target.createdAt ?? Date.now();
-  const quoted = options.quotedMessage && !selected.some(message => message.id === options.quotedMessage!.id)
-    ? options.quotedMessage : undefined;
+  const quoted = options.quotedMessage;
+
   return JSON.stringify({
     currentSpeakerId: character.id,
     currentTime: formatReadableTime(nowMs),
@@ -333,7 +334,7 @@ function roomPayload(character: RoomCharacter, target: RoomMessage, selected: re
     } : {}),
     ...(options.webEvidence?.length ? { webEvidence: options.webEvidence } : {}),
     ...(safeInteger(omittedHistory, 1) ? { omittedHistory } : {}),
-    visibleHistory: selected.map(message => {
+    visibleHistory: selected.filter(message => message.id !== quoted?.id || message.id === target.id).map(message => {
       const ago = formatRelativeAge(nowMs, message.createdAt);
       return {
         id: message.id,

@@ -1,7 +1,7 @@
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { checkRoomConfig, checkClosePolicy, ROOM_CLOSE_POLICY, ROOM_HISTORY_PAGE_LIMIT,
   roomInputId, type CheckedRoomConfig, type RoomClosePolicy } from "./config.js";
-import { buildRoomPromptFromPages, formatReadableTime, formatRelativeAge, type WebEvidenceItem } from "./context.js";
+import { buildRoomPromptFromPages, recallsHistory, ROOM_HISTORY_GAP_MS, formatReadableTime, formatRelativeAge, type WebEvidenceItem } from "./context.js";
 import { RoomStore, type RoomControlMutation, type RoomControlState, type RoomQueuePolicy,
   type RoomDeliveryObservation, type RoomHistorySearchHit, type LifecycleAdmission,
   type LifecycleAttempt, type LifecycleControlState, type LifecycleDeliveryItem,
@@ -1077,8 +1077,9 @@ export class VoiceRoom {
         Math.max(this.config.limits.outputTokens, ROOM_LIFECYCLE_MAX_TOKENS),
         Math.max(this.config.limits.outputTokens, this.config.limits.contextTokens - 1025),
       );
+    const candidates = this.store.promptHistory(target, this.now(), options.quotedMessage?.id);
     const base = buildRoomPromptFromPages(character, persona, target,
-      (limit, beforeId) => this.store.historyPage(limit, beforeId === undefined ? {} : { beforeId }),
+      (limit, beforeId) => candidates.filter(row => beforeId === undefined || row.id < beforeId).slice(-limit),
       { ...this.config.limits, outputTokens: lifecycleOutputReserve }, {
         now: this.now(),
         quotedMessage: options.quotedMessage,
@@ -1092,7 +1093,10 @@ export class VoiceRoom {
     // budget and privacy checks that cover the window cover it. A read that fails only costs
     // the turn its background: the window below is complete on its own.
     try {
-      const summaryText = this.store.memorySummary()?.text;
+      const summary = this.store.memorySummary();
+      const summaryText = summary && summary.lastMessageId < target.id
+        && (recallsHistory(target.text) || (target.createdAt ?? this.now()) - summary.lastMessageAt <= ROOM_HISTORY_GAP_MS)
+        ? summary.text : undefined;
       if (typeof summaryText === "string" && summaryText.trim() && this.permits(summaryText)) {
         payload.summaryBlock = summaryText.trim();
       }

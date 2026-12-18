@@ -8,7 +8,7 @@ import { checkedRoomControlResult } from "./types.js";
 import { qqMessageId } from "../qq-message.js";
 import type { WorkerObligation, WorkerTurnBinding, RoomGatePermit } from "./types.js";
 import type { RoomControlResult, RoomCharacter, RoomDelivery, RoomDeliveryMode, RoomInput, RoomMessage, RoomParticipationMode, ResolvedDeliveryMode, Trigger, TurnState } from "./types.js";
-import { sanitizeWorkerContextBudgetDiagnostic } from "./context.js";
+import { recallsHistory, ROOM_HISTORY_GAP_MS, ROOM_HISTORY_ZOMBIE_GAP_MS, sanitizeWorkerContextBudgetDiagnostic } from "./context.js";
 import type { AmbientCursor, AmbientPlannerCursorOutcome } from "./participation-planner.js";
 import { applySqlMigrations } from "./sql-migrations.js";
 
@@ -3399,6 +3399,35 @@ export class RoomStore {
       .all(...values, limit) as unknown as RoomMessage[];
     return rows.reverse();
   }
+  promptHistory(target: RoomMessage, now: number, quoteId?: number): RoomMessage[] {
+    const after = this.memoryCover()?.throughMessageId ?? 0;
+    const at = target.createdAt ?? now;
+    const since = Math.max(0, at - ROOM_HISTORY_GAP_MS);
+    const personalSince = recallsHistory(target.text) ? Math.max(0, at - ROOM_HISTORY_ZOMBIE_GAP_MS) : since;
+    const query = `WITH recent AS (
+      SELECT id,speaker_type AS speakerType,speaker_id AS speakerId,account_key AS accountKey,
+        target_id AS targetId,text,platform_id AS platformId,created_at AS createdAt,medium
+      FROM room_messages WHERE id > ? AND id < ? AND id != ? AND created_at >= ?
+      ORDER BY id DESC LIMIT 500
+    ), answers AS (
+      SELECT * FROM recent AS bot WHERE speakerType='bot' AND (medium!='voice' OR NOT EXISTS (
+        SELECT 1 FROM recent AS copy WHERE copy.speakerType='bot' AND copy.medium='text'
+          AND copy.targetId=bot.targetId AND copy.speakerId=bot.speakerId))
+    ), questions AS (
+      SELECT * FROM recent WHERE speakerType='user' AND speakerId=?
+        AND id IN (SELECT targetId FROM answers) ORDER BY id DESC LIMIT 20
+    ), chat AS (
+      SELECT * FROM recent WHERE speakerType='user' AND createdAt>=?
+        AND id NOT IN (SELECT id FROM questions) ORDER BY id DESC LIMIT 40
+    ), extra AS (
+      SELECT * FROM answers WHERE createdAt>=? AND (targetId IS NULL OR targetId NOT IN (SELECT id FROM questions))
+        ORDER BY id DESC LIMIT 2
+    )
+    SELECT * FROM questions UNION ALL SELECT * FROM answers WHERE targetId IN (SELECT id FROM questions)
+    UNION ALL SELECT * FROM chat UNION ALL SELECT * FROM extra ORDER BY id`;
+    return this.db.prepare(query).all(after, target.id, quoteId ?? -1, personalSince, target.speakerId, since, since) as unknown as RoomMessage[];
+  }
+
   historyMessage(id: number): RoomMessage | undefined {
     if (!Number.isSafeInteger(id) || id <= 0) throw new Error("room-history-message-invalid");
     return this.db.prepare(`SELECT id,speaker_type AS speakerType,speaker_id AS speakerId,

@@ -274,10 +274,30 @@ test("saveMemorySummary refuses a malformed row and a batch an earlier compactio
   assert.equal(store.memoryCover()?.messages, 2, "a refused write changes nothing");
 });
 
+test("independent asker history survives busy chat but never repeats covered rows", t => {
+  const base = Date.parse("2026-12-17T02:00:00Z");
+  const store = seedStore(t, base, 1);
+  const role = roomConfig().characters[0]!;
+  const turn = store.turn("first", role, base);
+  store.setTurn(turn, "text_sending");
+  store.textSent(turn, role, 1, "个人回答", "r1", base + 1);
+  for (let index = 0; index < 50; index++) {
+    store.appendUser(roomInput("other" + index, "旁人聊天", "20002"), base + 2 + index);
+  }
+  const target = store.historyMessage(store.appendUser(roomInput("new", "继续刚才的问题"), base + 100))!;
+  const rows = store.promptHistory(target, base + 100);
+  assert.equal(rows.length, 42);
+  assert.deepEqual(rows.slice(0, 2).map(row => row.id), [1, 2]);
+  assert.equal(store.promptHistory(target, base + 100, 2).some(row => row.id === 2), false);
+  store.saveMemorySummary({ text: "已有摘要", firstMessageId: 1, firstMessageAt: base,
+    lastMessageId: 2, lastMessageAt: base + 1, messages: 2, tokens: 5 }, base + 100);
+  assert.equal(store.promptHistory(target, base + 100).length, 40);
+});
+
 test("selection and compaction read the same window, so no row is left out of both", () => {
   // The default window: the row cap, whatever the configured history limit is.
   assert.equal(roomHistoryWindowRows({ maxHistory: 80 }), ROOM_HISTORY_MAX_ROWS);
-  assert.equal(roomHistoryWindowRows({ maxHistory: 25 }), ROOM_HISTORY_MAX_ROWS);
+  assert.equal(roomHistoryWindowRows({ maxHistory: 25 }), 25);
   // A smaller configured limit narrows both, so rows between the two boundaries cannot
   // end up neither shown nor summarized.
   assert.equal(roomHistoryWindowRows({ maxHistory: 10 }), 10);

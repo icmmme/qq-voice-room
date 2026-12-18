@@ -5148,7 +5148,7 @@ test("lifecyclePrompt leaves room for 1024-token output and generator protocol s
   assert.deepEqual(h.dispatches.map(d => d.text), ["满历史也能正常生成"]);
 });
 
-test("L1 context retains 10-hour overnight history with gap marker while 7-day zombie cutoff drops stale rows and keeps explicit quote", async t => {
+test("L1 context isolates new topics after a quiet night while 7-day zombie cutoff drops stale rows and keeps explicit quote", async t => {
   const { prepareNaturalRoomPrompt } = await import("../src/voice-room/prompt-render.js");
   let now = Date.parse("2026-11-24T22:00:00Z");
   const dir = mkdtempSync(join(tmpdir(), "qq-room-overnight-"));
@@ -5166,7 +5166,7 @@ test("L1 context retains 10-hour overnight history with gap marker while 7-day z
     assert.equal(h1.receive("8102", "昨晚聊到一半的旧话题二"), "observed");
     await h1.close();
 
-    // Advance 10 hours (next morning) and reopen the room store: L1 keeps recent messages and marks the 10-hour pause
+    // A fresh greeting starts a new conversation after the overnight gap.
     now += 10 * 60 * 60 * 1000;
     h = await lifecycleHarness(t, {
       root: dir,
@@ -5181,9 +5181,9 @@ test("L1 context retains 10-hour overnight history with gap marker while 7-day z
       quotedMessage?: { text: string };
     };
     assert.ok(typeof morningPayload.currentTime === "string" && morningPayload.currentTime.length >= 10);
-    assert.equal(morningPayload.visibleHistory.length, 3);
-    assert.deepEqual(morningPayload.visibleHistory.map(row => row.text), ["昨晚聊到一半的旧话题一", "昨晚聊到一半的旧话题二", "早安呀"]);
-    assert.equal(morningPayload.visibleHistory[2]!.ago, "刚刚");
+    assert.equal(morningPayload.visibleHistory.length, 1);
+    assert.deepEqual(morningPayload.visibleHistory.map(row => row.text), ["早安呀"]);
+    assert.equal(morningPayload.visibleHistory[0]!.ago, "刚刚");
     assert.equal(morningPayload.quotedMessage, undefined);
     const renderedMorning = prepareNaturalRoomPrompt(h.prompts[0]!, {
       deep: false,
@@ -5192,8 +5192,8 @@ test("L1 context retains 10-hour overnight history with gap marker while 7-day z
       hasSearchTools: false,
       hasFetchTool: false,
     });
-    assert.ok(renderedMorning.userMessage.includes("【以下是 10 小时前的聊天】"));
-    assert.ok(renderedMorning.userMessage.includes("昨晚聊到一半的旧话题二"));
+    assert.ok(!renderedMorning.userMessage.includes("【以下是 10 小时前的聊天】"));
+    assert.ok(!renderedMorning.userMessage.includes("昨晚聊到一半的旧话题二"));
 
     // Advance 8 days (exceeding 7-day zombie floor): close & reopen harness so worker lease is fresh, stale history is cut off, while explicit quote recalls 8101
     await h.close();
