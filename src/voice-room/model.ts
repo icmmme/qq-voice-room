@@ -1136,7 +1136,8 @@ export function roomMemoryCompactGenerator(config: ModelConfig, roomDataDir: str
  * and optional bounded read-only web_search / web_fetch tool calling).
  */
 export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
-  onFailure: (code: RoomModelFailure, diagnostic: RoomModelDiagnostic) => void = () => {}):
+  onFailure: (code: RoomModelFailure, diagnostic: RoomModelDiagnostic) => void = () => {},
+  onReply?: (metrics: Record<string, number>) => void):
   (prompt: RoomPrompt, signal: AbortSignal, maxChars: number, options?: RoomLifecycleGenerateOptions) => Promise<RoomLifecycleAnswer> {
   const registeredMaxTokens = Math.max(config.maxTokens, ROOM_LIFECYCLE_DEEP_MAX_TOKENS);
   const getRuntime = createRuntimeAccessor(config, roomDataDir, registeredMaxTokens);
@@ -1186,6 +1187,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
       ...(visionUnconfiguredNote ? { extraImageNote: visionUnconfiguredNote } : {}),
     });
     let currentSystemPrompt = prepared.systemPrompt;
+    let currentUserChars = prepared.userMessage.length;
     const buildMessages = (userText: string, withImages: boolean): Message[] => ([{
       role: "user" as const,
       content: withImages
@@ -1227,6 +1229,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           extraImageNote: "用户本次附带了图片，但图片加载失败；请坦诚告知当前无法查看图片，绝不猜测图片内容，并继续回答文字问题（如有）。",
         });
         currentSystemPrompt = fallbackPrepared.systemPrompt;
+        currentUserChars = fallbackPrepared.userMessage.length;
         currentMessages = buildMessages(fallbackPrepared.userMessage, false);
       };
 
@@ -1391,7 +1394,7 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           continue;
         }
 
-        const answer = parseNaturalLifecycleAnswer(result.stopReason, result.content, {
+        let answer = parseNaturalLifecycleAnswer(result.stopReason, result.content, {
           maxSegments,
           maxChars,
           deep,
@@ -1401,7 +1404,18 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
         // A turn that ran out of tool budget is the one place a model pastes what a tool
         // returned, or talks about the cap. Everything else answers as the model wrote it.
         if (answer.kind === "reply" && usedAnyTools && (softBrakeNudged || !allowToolsThisRound)) {
-          return Object.freeze({ kind: "reply" as const, segments: settleStoppedTurnAnswer(answer.segments) });
+          answer = Object.freeze({ kind: "reply" as const, segments: settleStoppedTurnAnswer(answer.segments) });
+        }
+        if (onReply && answer.kind === "reply") {
+          try {
+            onReply({
+              ...prepared.historyMetrics, systemChars: currentSystemPrompt.length, userChars: currentUserChars,
+              styleChars: entertainmentMode ? 0 : prompt.parts?.dreamStyle?.length ?? 0,
+              toolCalls: toolCallsUsed, toolTokensEstimate: currentMessages.reduce((sum, message) =>
+                sum + (message.role === "toolResult" ? estimateMessageTokens(message) : 0), 0),
+              replyChars: answer.segments.join("\n").length,
+            });
+          } catch {}
         }
         return answer;
       }

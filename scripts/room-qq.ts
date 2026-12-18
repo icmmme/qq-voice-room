@@ -145,7 +145,8 @@ async function main() {
       lifecycleModel: {
         visionCapable: hasVisionModel(model),
         generate: roomLifecycleGenerator({ ...model, contextWindow: room.limits.contextTokens },
-          settings.dataDir, (code, diagnostic) => console.log(JSON.stringify({ type: "model-error", code, diagnostic }))),
+          settings.dataDir, (code, diagnostic) => console.log(JSON.stringify({ type: "model-error", code, diagnostic })),
+          metrics => console.log(JSON.stringify({ type: "room-reply-metrics", ...metrics }))),
       },
       translateVoice: roomWorkerVoiceTranslator(model, settings.dataDir),
       onContextCompacted: notice => console.log(JSON.stringify({ type: "room-context-compacted", ...notice })),

@@ -56,6 +56,8 @@ test("a new OMP question after a quiet night keeps only two extra answers, with 
   }, { deep: true, maxSegments: 5, maxChars: 1200, hasSearchTools: true, hasFetchTool: true, entertainmentMode });
   const current = render("omp 是什么");
   assert.equal(current.userMessage.match(/旧答/g)?.length, 2);
+  assert.equal(current.historyMetrics.botChars, 2004);
+  assert.equal(current.historyMetrics.extraReplies, 2);
   assert.ok(current.userMessage.endsWith("omp 是什么"));
   assert.match(current.systemPrompt, /审核过的节奏示例/);
   assert.doesNotMatch(render("omp 是什么", true).systemPrompt, /审核过的节奏示例/);

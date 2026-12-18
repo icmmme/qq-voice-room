@@ -1154,6 +1154,10 @@ export class VoiceRoom {
         queryText: target.text,
         senderKey: request.senderKey,
         maxMemberTokens: profileTokenBudget,
+        ownsSource: (id, sender) => {
+          const row = this.store.historyMessage(id);
+          return row?.speakerType === "user" && row.speakerId === sender;
+        },
         maxRoomTokens: roomMemoryTokenBudget,
         now,
         permitsText: text => this.permits(text),

@@ -157,6 +157,7 @@ export interface SelectPromptMemoriesOptions {
   readonly entries: readonly RoomMemoryEntry[];
   readonly queryText: string;
   readonly senderKey?: string;
+  readonly ownsSource?: (id: number, sender: string) => boolean;
   readonly maxMemberItems?: number;
   readonly maxMemberTokens?: number;
   readonly maxRoomItems?: number;
@@ -626,6 +627,8 @@ export function selectPromptMemories(options: SelectPromptMemoriesOptions): Sele
   if (maxMemberItems > 0 && maxMemberTokens > 0) {
     for (const { entry } of memberCandidates) {
       if (memberProfile.length >= maxMemberItems) break;
+      const ownsSource = options.ownsSource;
+      if (ownsSource && senderKey && entry.sources?.some(id => !ownsSource(id, senderKey))) continue;
       const next = [...memberProfile, entry];
       const block = formatMemberProfileBlock(next, { permitsText: options.permitsText });
       // Candidates are ranked, so the first one that no longer fits ends the fill: a later,

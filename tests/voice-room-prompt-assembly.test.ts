@@ -296,6 +296,12 @@ test("RoomMemoryDistiller incrementally updates and expires non-pinned facts whi
     const updated = memoryStore.get(oldFact.entry.id, baseTs);
     assert.equal(updated?.content, "正在开发基于 Live2D 与 VRM 的数字角色项目");
     assert.deepEqual(updated?.sources, [live2dRow], "an update keeps the row it was rewritten from");
+    const selected = (valid: boolean) => memoryStore.selectPromptMemories({
+      senderKey: updated!.senderKey, queryText: "Live2D", now: baseTs,
+      ownsSource: id => valid && id === live2dRow,
+    }).memberProfile.some(entry => entry.id === updated!.id);
+    assert.equal(selected(true), true);
+    assert.equal(selected(false), false);
     assert.equal(memoryStore.get(staleStatus.entry.id, baseTs), undefined);
     assert.equal(memoryStore.get(pinnedRule.entry.id, baseTs)?.content, "主人置顶规矩不可修改或过期");
   } finally {

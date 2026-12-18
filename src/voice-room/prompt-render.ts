@@ -3,7 +3,16 @@ import { ROOM_HISTORY_GAP_MS } from "./context.js";
 import { renderPersonaSections, type RoomPromptMode } from "./persona-sections.js";
 import type { RoomPrompt, RoomPromptParts } from "./types.js";
 
+export interface HistoryMetrics {
+  groupRows: number;
+  qaRows: number;
+  extraReplies: number;
+  botChars: number;
+  profileChars: number;
+}
+
 export interface PreparedNaturalPrompt {
+  readonly historyMetrics: HistoryMetrics;
   readonly systemPrompt: string;
   readonly userMessage: string;
   readonly characterName: string;
@@ -319,6 +328,7 @@ function renderNaturalUserMessage(
   memoryBlock: string | undefined,
   imageNotice: string | undefined,
   extraImageNote: string | undefined,
+  metrics: HistoryMetrics,
 ): string {
   const combinedImage = [imageNotice, extraImageNote?.trim()].filter(Boolean).join("\n");
   let payload: ParsedRoomPayload;
@@ -350,7 +360,12 @@ function renderNaturalUserMessage(
   const rawContextRows = history.filter(row => row !== targetRow && (payload.quotedMessage?.id == null || row.id !== payload.quotedMessage.id));
   // Filter duplicate bot audio translation rows so bilingual TTS copies do not crowd out real chat context.
   const { chat, qa, recent } = partitionHistory(rawContextRows, targetRow);
+  metrics.groupRows = chat.length;
+  metrics.qaRows = qa.length;
+  metrics.extraReplies = recent.length;
+  metrics.botChars = [...qa, ...recent].reduce((sum, row) => sum + (row.speakerType === "bot" ? row.text?.length ?? 0 : 0), 0);
   const { roomBlock, profileBlock } = splitMemoryBlocks(memoryBlock);
+  metrics.profileChars = profileBlock?.length ?? 0;
   const summaryBlock = typeof payload.summaryBlock === "string" ? payload.summaryBlock.trim() : "";
 
   const sections: string[] = [];
@@ -416,12 +431,14 @@ export function prepareNaturalRoomPrompt(prompt: RoomPrompt, options: NaturalPro
   const sections = prompt.parts ?? parseSystemSections(prompt.systemPrompt);
   const characterName = sections.characterName || extractCharacterName(prompt.systemPrompt, prompt.characterId);
   const systemPrompt = buildUnifiedSystemPrompt(characterName, sections, options);
+  const historyMetrics = { groupRows: 0, qaRows: 0, extraReplies: 0, botChars: 0, profileChars: 0 };
   const userMessage = renderNaturalUserMessage(
     prompt.messages[0].content,
     characterName,
     sections.memoryBlock,
     sections.imageNotice,
     options.extraImageNote,
+    historyMetrics,
   );
-  return { systemPrompt, userMessage, characterName, isAmbient: sections.isAmbient };
+  return { systemPrompt, userMessage, characterName, historyMetrics, isAmbient: sections.isAmbient };
 }
