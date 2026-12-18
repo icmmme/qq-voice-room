@@ -74,6 +74,7 @@ export function roomPublicPolicy(settings: RoomQqSettings, model: ModelConfig, c
           && typeof (m as { text?: unknown }).text === "string" && permitsText((m as { text: string }).text)))
         && (quoted === undefined || (Boolean(quoted && typeof quoted === "object"
           && typeof quoted.text === "string" && permitsText(quoted.text))))
+        && (payload.dreamFocus === undefined || (typeof payload.dreamFocus === "string" && permitsText(payload.dreamFocus)))
         && validWebEvidence(payload.webEvidence)
         && (voiceTranslation === undefined || (typeof voiceTranslation?.sourceText === "string"
           && permitsText(voiceTranslation.sourceText)));

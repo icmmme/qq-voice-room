@@ -89,6 +89,7 @@ export async function startRoomQq(settings: RoomQqSettings,
       distillMemory?: MemoryDistillGenerator;
       onMemoryDistilled?: (result: MemoryDistillResult) => void;
       compactMemory?: MemoryCompactGenerator;
+      learnExpression?: MemoryCompactGenerator;
       onMemoryCompacted?: (notice: MemoryCompactNotice) => void;
       digestConfig?: RoomDigestConfig;
       digestFallbackModelId?: string;
@@ -633,6 +634,17 @@ export async function startRoomQq(settings: RoomQqSettings,
           return;
         }
         const controlFeedback = room.consumeControlFeedback(input);
+        if (trimmed.startsWith("/room dream ")) {
+          if (controlFeedback && input.senderId === config.ownerId && deps.permitsText(controlFeedback)) {
+            const peer = peers.get(accountKey);
+            if (peer?.open) {
+              void peer.request("send_private_msg", {
+                user_id: Number(config.ownerId), message: [{ type: "text", data: { text: controlFeedback } }], auto_escape: true,
+              }).catch(() => notice("error", "dream-private-feedback-failed"));
+            }
+          }
+          return;
+        }
         const lifecycle = room.store.lifecycleControlState();
         const funEnabled = room.store.entertainmentMode();
         let text: string;
@@ -845,7 +857,7 @@ export async function startRoomQq(settings: RoomQqSettings,
     }
   };
   const dreamAbort = new AbortController();
-  const generateDream = deps.compactMemory;
+  const generateDream = deps.learnExpression;
   const dreamTimer = workerSelected && generateDream ? setInterval(() => {
     const now = deps.now?.() ?? Date.now();
     for (const character of config.characters) {

@@ -62,6 +62,7 @@ interface ParsedRoomPayload {
   readonly omittedHistory?: number;
   /** The rolling summary of the rows that fell out of the window, written by the runtime. */
   readonly summaryBlock?: string;
+  readonly dreamFocus?: string;
 }
 
 function extractCharacterName(systemPrompt: string, fallbackId: string): string {
@@ -419,6 +420,7 @@ function renderNaturalUserMessage(
     sections.push(`【图片输入状态】\n${combinedImage}`);
   }
 
+  if (typeof payload.dreamFocus === "string" && payload.dreamFocus) sections.push(payload.dreamFocus);
   if (targetRow && typeof targetRow.text === "string") {
     sections.push(`【当前需要你回应的消息】\n${formatChatLine(targetRow, labelOf)}`);
   }

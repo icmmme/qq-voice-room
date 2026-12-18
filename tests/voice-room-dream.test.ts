@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dreamControl, dreamNight, dreamStyle } from "../src/voice-room/dream.js";
+import { dreamControl, dreamFocus, dreamNight, dreamStyle } from "../src/voice-room/dream.js";
 import type { RoomMessage } from "../src/voice-room/types.js";
 
 const now = Date.parse("2026-12-17T19:15:00Z");
@@ -49,6 +49,55 @@ test("nightly samples require owner evidence and approval, stay role scoped and 
   assert.equal(dreamStyle(store, "other", permits), "");
   control("rollback");
   assert.equal(dreamStyle(store, "rin", permits), "");
+});
+
+test("related views expire, newer positions supersede earlier ones and revisions remain reviewable", async () => {
+  const { store, control } = fixture();
+  const day = 86400000;
+  for (const [index, take] of ["先试用", "等接口稳定再用"].entries()) {
+    control("correct OMP " + take);
+    const signal = new AbortController().signal;
+    await dreamNight(store, "rin", "owner", now + day * index, async () => JSON.stringify({
+      ...sample, source: 0, scale: "深入", voice: "先检查状态归属。\n" + "例".repeat(600),
+      principle: "先看问题再决定展开程度", view: { topic: "OMP", take, focus: "终端工具", days: 7 },
+    }), permits, signal);
+    assert.ok(control("diff").includes(take));
+    assert.doesNotMatch(dreamStyle(store, "rin", permits), /终端工具/);
+    control("accept");
+  }
+  const focus = (question: string, at = now) => dreamFocus(store, "rin", question, at, permits);
+  assert.match(dreamStyle(store, "rin", permits), /先看问题再决定展开程度/);
+  assert.match(focus("omp 适合吗"), /等接口稳定再用/);
+  assert.doesNotMatch(focus("OMP"), /先试用/);
+  assert.equal(focus("数据库"), "");
+  assert.equal(focus("compiler"), "");
+  assert.equal(focus("OMP", now + 8 * day), "");
+  assert.match(control("versions"), /版本 1/);
+  assert.match(control("diff 1"), /先试用/);
+  control("rollback 1");
+  assert.match(focus("OMP"), /先试用/);
+  control("rollback 0");
+  assert.equal(dreamStyle(store, "rin", permits), "");
+  assert.equal(focus("OMP"), "");
+});
+
+test("owner bursts are read together and intervening questions break implicit attribution", async () => {
+  const { store, rows } = fixture();
+  rows.push({ ...rows[2]!, id: 4, text: "用途讲明白就够了" });
+  const run = async () => {
+    let input = "";
+    await dreamNight(store, "rin", "owner", now, async (_, raw) => {
+      input = raw;
+      return "{}";
+    }, permits, new AbortController().signal);
+    return input;
+  };
+  rows.splice(2, 0, { ...rows[0]!, id: 5, text: "明天天气怎么样？" });
+  assert.equal(await run(), "");
+  rows.splice(2, 1);
+  const episodes = JSON.parse(await run()).episodes;
+  assert.equal(episodes.length, 1);
+  assert.match(episodes[0].owner, /用途讲明白/);
 });
 
 test("private content, a bot citation and stale generations cannot become samples", async () => {

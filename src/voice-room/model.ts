@@ -1110,8 +1110,8 @@ export function roomMemoryDistillGenerator(config: ModelConfig, roomDataDir: str
 }
 
 /** Background generator for context compaction, on the same single-turn route as distillation. */
-export function roomMemoryCompactGenerator(config: ModelConfig, roomDataDir: string): MemoryCompactGenerator {
-  const maxTokens = 1024;
+export function roomMemoryCompactGenerator(config: ModelConfig, roomDataDir: string, task: "summary" | "dream" = "summary"): MemoryCompactGenerator {
+  const maxTokens = task === "dream" ? 4096 : 1024;
   const getRuntime = createRuntimeAccessor(config, roomDataDir, maxTokens);
   return async (systemPrompt: string, userMessage: string, signal: AbortSignal): Promise<string> => {
     signal.throwIfAborted();
@@ -1123,7 +1123,7 @@ export function roomMemoryCompactGenerator(config: ModelConfig, roomDataDir: str
       systemPrompt,
       userMessages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
       maxTokens,
-      timeoutMs: 30_000,
+      timeoutMs: task === "dream" ? 90_000 : 30_000,
       signal,
     });
     return extractAssistantText(completed.result.content);

@@ -7017,6 +7017,7 @@ test("Stage 2 scoped long-term memory: owner-only commands, privacy gating, and 
       sealObservations: async () => {},
     });
 
+    assert.equal(first.room.receiveLifecycle(roomInput("99498", "/room dream character-a accept", [], { senderId: "20002" }), QUEUE), "rejected");
     // Non-owner memory commands are strictly rejected
     assert.equal(first.room.receiveLifecycle(roomInput("99501", "/room remember 群友周末开黑", [], { senderId: "20002" }), QUEUE), "rejected");
     assert.equal(first.room.receiveLifecycle(roomInput("99502", "/room memory", [], { senderId: "20002" }), QUEUE), "rejected");
@@ -7311,6 +7312,13 @@ test("NapCat mutual QR rescue sends private PNG on disconnect and supports on-de
     await waitFor(() => sent.filter(s => s.action === "send_private_msg").length === 2, "manual-qr-rescue-sent");
     await waitFor(() => sent.some(s => s.action === "send_group_msg"
       && JSON.stringify(s.params.message).includes("已私聊发送")), "manual-qr-group-ack");
+    wsA.send(JSON.stringify({
+      post_type: "message", message_type: "group", group_id: 10000, user_id: 10001,
+      self_id: 10002, message_id: 98502, message: [{ type: "text", data: { text: "/room dream character-a status" } }],
+    }));
+    await waitFor(() => sent.some(item => item.action === "send_private_msg" && item.params.user_id === 10001
+      && JSON.stringify(item.params.message).includes("暂无候选")), "dream-review-private");
+    assert.ok(!sent.some(item => item.action === "send_group_msg" && JSON.stringify(item.params.message).includes("暂无候选")));
   } finally {
     wsA?.terminate();
     wsB?.terminate();

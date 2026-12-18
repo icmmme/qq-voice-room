@@ -132,6 +132,7 @@ async function main() {
       distillMemory: roomMemoryDistillGenerator(model, settings.dataDir),
       onMemoryDistilled: result => console.log(JSON.stringify({ type: "memory-distilled", ...result })),
       compactMemory: roomMemoryCompactGenerator(model, settings.dataDir),
+      learnExpression: roomMemoryCompactGenerator(model, settings.dataDir, "dream"),
       onMemoryCompacted: notice => console.log(JSON.stringify({ type: "memory-compacted", ...notice })),
       digestConfig,
       digestFallbackModelId: model.modelId,

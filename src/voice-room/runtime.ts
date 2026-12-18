@@ -40,7 +40,7 @@ import {
   parseMemoryCommand,
   RoomMemoryStore,
 } from "./memory.js";
-import { dreamControl, dreamStyle } from "./dream.js";
+import { dreamControl, dreamFocus, dreamStyle } from "./dream.js";
 import type { RoomMemoryDistiller } from "./memory-distiller.js";
 import type { RoomMemoryCompactor } from "./memory-compactor.js";
 import { parseOwnerControlIntent, type OwnerControlIntent } from "./control-intent.js";
@@ -516,7 +516,7 @@ export class VoiceRoom {
       || (text && !this.permits(text))) return "rejected";
     if (text.startsWith("/room")) {
       if (input.senderId !== this.config.ownerId) return "rejected";
-      const dream = /^\/room dream (\S+) (status|accept|reject|rollback|clear|correct .+)$/u.exec(text);
+      const dream = /^\/room dream (\S+) (status|versions|accept|reject|(?:diff|rollback)(?: \d+)?|clear|correct .+)$/u.exec(text);
       if (dream) {
         const role = this.config.characters.find(item => item.id === dream[1] || item.name === dream[1]);
         if (!role) return "rejected";
@@ -1167,7 +1167,11 @@ export class VoiceRoom {
         permitsText: text => this.permits(text),
       })
       : { memberProfile: [], roomContext: [] };
-    let style = options.entertainmentMode ? "" : dreamStyle(this.store, character.id, value => this.permits(value));
+    if (!options.entertainmentMode && !ambient) {
+      const focus = dreamFocus(this.store, character.id, target.text, now, value => this.permits(value));
+      if (focus) payload.dreamFocus = focus;
+    }
+    let style = options.entertainmentMode || ambient ? "" : dreamStyle(this.store, character.id, value => this.permits(value));
     let selectedRoomMemories = [...selectedMemories.roomContext];
     let selectedMemberMemories = [...selectedMemories.memberProfile];
     /** The dynamic parts of one turn, kept apart so a renderer never parses the joined string. */
@@ -1221,6 +1225,10 @@ export class VoiceRoom {
     const history = Array.isArray(payload.visibleHistory)
       ? [...(payload.visibleHistory as Array<{ id?: unknown }>)] : [];
     let content = JSON.stringify(payload);
+    if (payload.dreamFocus && maxInputTokens > 0 && estimateTokens(systemPrompt + "\n" + content) > maxInputTokens) {
+      delete payload.dreamFocus;
+      content = JSON.stringify(payload);
+    }
     if (style && maxInputTokens > 0 && estimateTokens(systemPrompt + "\n" + content) > maxInputTokens) {
       style = "";
       promptParts = buildPromptParts(selectedRoomMemories, selectedMemberMemories);
