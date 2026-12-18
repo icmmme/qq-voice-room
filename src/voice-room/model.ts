@@ -346,7 +346,8 @@ function tryParseJsonTolerant(raw: string): { readonly ok: true; readonly value:
 export function parseDeepLifecycleAnswer(stopReason: string,
   content: readonly { readonly type: string; readonly text?: string }[],
   maxSegments = ROOM_LIFECYCLE_DEEP_MAX_SEGMENTS,
-  maxChars = 4000): RoomLifecycleAnswer {
+  maxChars = 4000, stopped = false): RoomLifecycleAnswer {
+  const normalize = (parts: string[]) => normalizeDeepSegments(stopped ? settleStoppedTurnAnswer(parts) : parts, maxSegments, maxChars);
   if (stopReason !== "stop") throw new RoomModelError("incomplete");
   const rawText = extractAssistantText(content);
   if (!rawText.trim()) throw new RoomModelError("empty");
@@ -367,17 +368,17 @@ export function parseDeepLifecycleAnswer(stopReason: string,
         }
         return "";
       }).filter(item => item.trim().length > 0);
-      const normalized = normalizeDeepSegments(texts, maxSegments, maxChars);
+      const normalized = normalize(texts);
       if (normalized) return Object.freeze({ kind: "reply", segments: normalized });
     }
     if (typeof row.text === "string" && row.text.trim()) {
       const parts = row.text.replace(/\r\n?/g, "\n").split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
-      const normalized = normalizeDeepSegments(parts, maxSegments, maxChars);
+      const normalized = normalize(parts);
       if (normalized) return Object.freeze({ kind: "reply", segments: normalized });
     }
     if (typeof row.content === "string" && row.content.trim()) {
       const parts = row.content.replace(/\r\n?/g, "\n").split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
-      const normalized = normalizeDeepSegments(parts, maxSegments, maxChars);
+      const normalized = normalize(parts);
       if (normalized) return Object.freeze({ kind: "reply", segments: normalized });
     }
     throw new RoomModelError("invalid-schema");
@@ -387,7 +388,7 @@ export function parseDeepLifecycleAnswer(stopReason: string,
   const cleaned = stripped.replace(/\r\n?/g, "\n").trim();
   if (!cleaned.startsWith("{")) {
     const parts = cleaned.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
-    const normalized = normalizeDeepSegments(parts, maxSegments, maxChars);
+    const normalized = normalize(parts);
     if (normalized) return Object.freeze({ kind: "reply", segments: normalized });
   }
   throw new RoomModelError("invalid-json");
@@ -431,7 +432,7 @@ function stripLeakedToolMarkup(raw: string): { readonly text: string; readonly l
  */
 const RAW_TOOL_OUTPUT = /"status"\s*:\s*"(?:ok|empty)"|"hits"\s*:\s*\[|"toolCallId"|"query"\s*:\s*"|"context_budget_tight"|"time_budget_tight"|"fetch_failed_or_blocked"/i;
 /** Talk about the cap itself: the model repeating the note it was given, in the asker's face. */
-const INTERNAL_LIMIT_TALK = /搜索次数或剩余时间已到|工具调用已关闭|工具调用已达上限|剩余时间不够再查|这次没有执行|本轮工具(?:调用|已经用完)|抓取工具/;
+const INTERNAL_LIMIT_TALK = /搜索次数或剩余时间已到|工具调用已关闭|工具调用已达上限|剩余时间不够再查|这次没有执行|本轮工具(?:调用|已经用完)/;
 /** A sentence that only makes sense after an answer that was never sent. */
 const SUPPLEMENT_LEAD = /^(?:刚才那部分|刚补一句|补一句|补充一句|接着刚才|接着上(?:面|条)|上一条)/;
 /** What the group sees when a stopped turn left nothing usable. */
@@ -445,39 +446,24 @@ export const TOOL_LIMIT_FALLBACK_BODY = "这题我没查完，可以换个问法
  * answer to attach to. When nothing usable is left, the asker gets one fixed sentence
  * instead of a lookup pasted into the group.
  */
-export function settleStoppedTurnAnswer(segments: readonly string[]): readonly string[] {
-  const piecesOf = (text: string): string[] =>
-    text.split(/(?<=[。！？!?])|\n+/).map(part => part.trim()).filter(Boolean);
-  const usable = (text: string): string | undefined => {
-    const trimmed = text.trim();
-    if (!trimmed || RAW_TOOL_OUTPUT.test(trimmed)) return undefined;
-    const kept = piecesOf(trimmed).filter(part => !INTERNAL_LIMIT_TALK.test(part));
-    const body = kept.join("").trim();
-    if (!body || INTERNAL_LIMIT_TALK.test(body)) return undefined;
-    // A trailing comma means the sentence was cut off mid-thought.
-    if (/[，、：:]$/.test(body) && !/[。！？!?]/.test(body)) return undefined;
-    return body;
-  };
-
-  let main: string | undefined;
-  const extras: string[] = [];
-  for (const raw of segments) {
-    const text = raw.trim();
-    if (!text) continue;
-    if (SUPPLEMENT_LEAD.test(text)) {
-      const extra = usable(text.replace(SUPPLEMENT_LEAD, "").replace(/^[：:\s，,]+/, ""));
-      if (extra) extras.push(extra);
+export function settleStoppedTurnAnswer(paragraphs: readonly string[]): readonly string[] {
+  const kept: string[] = [];
+  for (const paragraph of paragraphs) {
+    if (RAW_TOOL_OUTPUT.test(paragraph)) continue;
+    const body = paragraph.split(/(?<=[。！？!?])|(?<=\n)/u)
+      .filter(sentence => !INTERNAL_LIMIT_TALK.test(sentence)).join("").trim();
+    if (!body) continue;
+    if (!SUPPLEMENT_LEAD.test(body)) {
+      kept.push(body);
       continue;
     }
-    const body = usable(text);
-    if (!body || SUPPLEMENT_LEAD.test(body)) continue;
-    main = body;
-    extras.length = 0;
+    const previous = kept.at(-1);
+    const extra = body.replace(SUPPLEMENT_LEAD, "").replace(/^[：:\s，,]+/, "");
+    if (previous && extra) kept[kept.length - 1] = previous + (/[。！？!?]$/.test(previous) ? "" : "。") + extra;
   }
-  if (!main) return Object.freeze([TOOL_LIMIT_FALLBACK_BODY]);
-  if (!extras.length) return Object.freeze([main]);
-  const gap = /[。！？!?]$/.test(main) ? "" : "。";
-  return Object.freeze([`${main}${gap}${extras.join("")}`]);
+  const last = kept.at(-1);
+  if (last && /[，、：:]$/.test(last) && !/[。！？!?]/.test(last)) kept.pop();
+  return Object.freeze(kept.length ? kept : [TOOL_LIMIT_FALLBACK_BODY]);
 }
 
 /**
@@ -492,6 +478,7 @@ export function parseNaturalLifecycleAnswer(
     readonly maxChars: number;
     readonly deep?: boolean;
     readonly usedWebTools?: boolean;
+    readonly stopped?: boolean;
     readonly characterName?: string;
   },
 ): RoomLifecycleAnswer {
@@ -508,14 +495,18 @@ export function parseNaturalLifecycleAnswer(
   if (/^\[?SKIP\]?$/i.test(trimmed)) return Object.freeze({ kind: "skip" });
 
   if (trimmed.startsWith("{") || /^```(?:json)?\s*\{/i.test(trimmed)) {
-    return parseDeepLifecycleAnswer(stopReason, content, options.maxSegments, options.maxChars);
+    if (options.stopped && RAW_TOOL_OUTPUT.test(trimmed)) {
+      return Object.freeze({ kind: "reply", segments: [TOOL_LIMIT_FALLBACK_BODY] });
+    }
+    return parseDeepLifecycleAnswer(stopReason, content, options.maxSegments, options.maxChars, options.stopped);
   }
 
   const withoutFence = stripJsonFence(trimmed).replace(/\r\n?/g, "\n").trim();
   if (/^\[?SKIP\]?$/i.test(withoutFence)) return Object.freeze({ kind: "skip" });
 
   const cleaned = stripCharacterPrefix(withoutFence, options.characterName);
-  const paragraphs = cleaned.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+  const original = cleaned.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+  const paragraphs = options.stopped ? settleStoppedTurnAnswer(original) : original;
   if (!paragraphs.length) throw new RoomModelError("empty");
 
   const totalChars = [...cleaned].length;
@@ -526,7 +517,7 @@ export function parseNaturalLifecycleAnswer(
     const fitsParagraphs = paragraphs.length <= options.maxSegments
       && paragraphs.every(p => [...p].length <= chunkLimit);
     if (!fitsParagraphs) {
-      const chunked = semanticChunks(cleaned, chunkLimit);
+      const chunked = semanticChunks(paragraphs.join("\n\n"), chunkLimit);
       if (chunked.length > 0) candidateSegments = chunked;
     }
   }
@@ -1378,7 +1369,8 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           continue;
         }
 
-        const leakCheck = stripLeakedToolMarkup(extractAssistantText(result.content));
+        const rawReply = extractAssistantText(result.content);
+        const leakCheck = stripLeakedToolMarkup(rawReply);
         if (result.stopReason === "stop" && leakCheck.leaked && !leakCheck.text && !dsmlRecoveryAttempted) {
           dsmlRecoveryAttempted = true;
           disableToolsFallback = true;
@@ -1394,22 +1386,17 @@ export function roomLifecycleGenerator(config: ModelConfig, roomDataDir: string,
           continue;
         }
 
-        let answer = parseNaturalLifecycleAnswer(result.stopReason, result.content, {
-          maxSegments,
-          maxChars,
-          deep,
-          usedWebTools,
-          characterName: prepared.characterName,
+        const stopped = usedAnyTools && (softBrakeNudged || !allowToolsThisRound);
+        const answer = parseNaturalLifecycleAnswer(result.stopReason, result.content, {
+          maxSegments, maxChars, deep, usedWebTools, stopped, characterName: prepared.characterName,
         });
-        // A turn that ran out of tool budget is the one place a model pastes what a tool
-        // returned, or talks about the cap. Everything else answers as the model wrote it.
-        if (answer.kind === "reply" && usedAnyTools && (softBrakeNudged || !allowToolsThisRound)) {
-          answer = Object.freeze({ kind: "reply" as const, segments: settleStoppedTurnAnswer(answer.segments) });
-        }
         if (onReply && answer.kind === "reply") {
           try {
             onReply({
               ...prepared.historyMetrics, systemChars: currentSystemPrompt.length, userChars: currentUserChars,
+              toolStopped: Number(stopped), rawReplyChars: rawReply.length,
+              rawParagraphs: rawReply.split(/\n{2,}/).filter(part => part.trim()).length,
+              replySegments: answer.segments.length,
               styleChars: entertainmentMode ? 0 : prompt.parts?.dreamStyle?.length ?? 0,
               toolCalls: toolCallsUsed, toolTokensEstimate: currentMessages.reduce((sum, message) =>
                 sum + (message.role === "toolResult" ? estimateMessageTokens(message) : 0), 0),

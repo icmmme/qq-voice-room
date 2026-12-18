@@ -204,9 +204,11 @@ test("a turn that spends its whole tool budget answers from what it has, with no
   for (let index = 0; index < ROOM_MAX_TOOL_CALLS; index += 1) {
     queue.push({ kind: "tool-calls", calls: [{ id: `tc-${index}`, name: "web_search", arguments: JSON.stringify({ query: `Redis topic ${index}` }) }] });
   }
-  queue.push({ kind: "text", text: "Redis 集群把键空间分成 16384 个槽位。" });
+  const paragraphs = ["Redis 集群把键空间分成 16384 个槽位。", "槽位分配给不同的节点。", "扩容时迁移槽位即可。"];
+  queue.push({ kind: "text", text: [...paragraphs, "工具调用已达上限。"].join("\n\n") });
   const mock = await startMockSseServer(queue);
   const dir = mkdtempSync(join(tmpdir(), "qq-tool-budget-"));
+  let metrics: Record<string, number> = {};
   try {
     const generate = roomLifecycleGenerator({
       baseUrl: mock.baseUrl,
@@ -216,7 +218,7 @@ test("a turn that spends its whole tool budget answers from what it has, with no
       maxTokens: 1024,
       requestTimeoutMs: 10000,
       thinkingMode: "off",
-    }, dir);
+    }, dir, undefined, value => { metrics = value; });
     const web: RoomWebToolkit = {
       hasSearch: true,
       search: async q => [{ title: q, url: `https://example.com/${encodeURIComponent(q)}`, snippet: "snippet" }],
@@ -225,6 +227,10 @@ test("a turn that spends its whole tool budget answers from what it has, with no
 
     const answer = await generate(makeTestPrompt(), new AbortController().signal, 500, { deep: true, web });
     assert.equal(answer.kind, "reply");
+    assert.deepEqual(answer, { kind: "reply", segments: paragraphs });
+    assert.equal(metrics.toolStopped, 1);
+    assert.equal(metrics.rawParagraphs, 4);
+    assert.equal(metrics.replySegments, 3);
     // The round after the budget ran out still offered no tools.
     const last = mock.requests.at(-1)!;
     assert.equal(last.tools?.length ?? 0, 0, "the round past the budget offers no tools");
@@ -239,6 +245,20 @@ test("a turn that spends its whole tool budget answers from what it has, with no
     await mock.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("stopped answers retain normal paragraphs before delivery splitting", () => {
+  const parse = (text: string) => parseNaturalLifecycleAnswer("stop", [{ type: "text", text }],
+    { stopped: true, maxSegments: 6, maxChars: 500, deep: true });
+  const paragraphs = ["先看这些：", "保留第一行\n保留第二行。", "最后再作判断。"];
+  const expected = { kind: "reply", segments: paragraphs };
+  assert.deepEqual(parse(paragraphs.join("\n\n")), expected);
+  assert.deepEqual(parse(JSON.stringify({ kind: "reply", segments: paragraphs })), expected);
+  assert.deepEqual(parse('{"status":"ok","content":"原始抓取内容"}'), { kind: "reply", segments: [TOOL_LIMIT_FALLBACK_BODY] });
+  assert.deepEqual(parse('结论。\n\n{"hits":[]}\n\n抓取工具也有局限。'),
+    { kind: "reply", segments: ["结论。", "抓取工具也有局限。"] });
+  const answer = parse("首段。\n\n" + "完整的长句。".repeat(110) + "\n\n尾段。");
+  assert.ok(answer.kind === "reply" && answer.segments.join("").includes("首段。") && answer.segments.at(-1)?.endsWith("尾段。"));
 });
 
 test("settleStoppedTurnAnswer keeps the model's answer and drops what a stopped turn must not send", () => {
